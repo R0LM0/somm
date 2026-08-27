@@ -4,6 +4,8 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -121,6 +123,56 @@ func TestValidateConfig_NoOpenRouter(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("expected improvement for missing OPENROUTER_API_KEY, got: %v", result.Improvements)
+	}
+}
+
+func TestReadCurrentAssignments_UsesStandardAgentBlock(t *testing.T) {
+	tmp := t.TempDir()
+	path := filepath.Join(tmp, "opencode.json")
+	data := []byte(`{"agent":{"sdd-apply":{"model":"openai/gpt-5.6"},"review-risk":{"model":"kimi-for-coding/kimi-k2"}},"mcp":{"somm":{}}}`)
+	if err := os.WriteFile(path, data, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	assignments, available := readCurrentAssignments(&Client{OpenCodeConfigPath: path})
+	if !available {
+		t.Fatal("expected the standard agent block to be available")
+	}
+	if assignments["sdd-apply"] != "openai/gpt-5.6" || assignments["review-risk"] != "kimi-for-coding/kimi-k2" {
+		t.Fatalf("assignments = %#v", assignments)
+	}
+}
+
+func TestReadCurrentAssignments_MissingAgentBlockIsUnevaluated(t *testing.T) {
+	tmp := t.TempDir()
+	path := filepath.Join(tmp, "opencode.json")
+	if err := os.WriteFile(path, []byte(`{"mcp":{}}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, available := readCurrentAssignments(&Client{OpenCodeConfigPath: path})
+	if available {
+		t.Fatal("expected missing agent block to disable score evaluation")
+	}
+}
+
+func TestMatchesProviderScope_SeparatesOpenCodeTiers(t *testing.T) {
+	cases := []struct {
+		name, subscription string
+		scope              []string
+		want               bool
+	}{
+		{"go accepts shared model", "go", []string{"opencode-go"}, true},
+		{"zen does not accept go-only model", "go", []string{"opencode-zen"}, false},
+		{"zen accepts shared model", "both", []string{"opencode-zen"}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			model := EnrichedModel{Subscription: tc.subscription}
+			if got := matchesProviderScope(model, tc.scope); got != tc.want {
+				t.Fatalf("matchesProviderScope() = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 

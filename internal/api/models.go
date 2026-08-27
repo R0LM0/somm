@@ -133,6 +133,9 @@ type Client struct {
 	HTTPClient *http.Client
 	OCAPIKey   string
 	ORAPIKey   string
+	// OpenCodeConfigPath optionally overrides the standard opencode.json path.
+	// It is primarily useful for validation and isolated tests.
+	OpenCodeConfigPath string
 	// Discoverer reports models served by providers configured on this host
 	// (design D1/D2). nil means the default execDiscoverer (production
 	// behavior, per Requirement: Discovery Is On By Default); tests inject a
