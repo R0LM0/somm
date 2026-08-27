@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/R0LM0/somm/v2/internal/profile"
@@ -10,10 +11,11 @@ import (
 
 // ValidationResult contains the full validation output.
 type ValidationResult struct {
-	Providers    []ProviderStatusDetail `json:"providers"`
-	AgentChecks  []AgentCheck           `json:"agentChecks"`
-	Score        int                    `json:"score"`
-	Improvements []string               `json:"improvements"`
+	Providers      []ProviderStatusDetail `json:"providers"`
+	AgentChecks    []AgentCheck           `json:"agentChecks"`
+	Score          int                    `json:"score"`
+	ScoreEvaluated bool                   `json:"scoreEvaluated"`
+	Improvements   []string               `json:"improvements"`
 }
 
 // ProviderStatusDetail extends ProviderStatus with model count.
@@ -36,22 +38,8 @@ type AgentCheck struct {
 func ValidateConfig(ctx context.Context, client *Client, prof *profile.Profile) (*ValidationResult, error) {
 	result := &ValidationResult{}
 
-	// 1. Check provider status.
-	ocConfigured := client.OCAPIKey != ""
-	orConfigured := client.ORAPIKey != ""
-
-	result.Providers = append(result.Providers, ProviderStatusDetail{
-		Name:       "OpenCode Go",
-		Configured: ocConfigured,
-	})
-	result.Providers = append(result.Providers, ProviderStatusDetail{
-		Name:       "OpenRouter",
-		Configured: orConfigured,
-	})
-
-	// 2. Fetch models if OpenCode is configured.
 	var models []EnrichedModel
-	if ocConfigured {
+	if client.OCAPIKey != "" {
 		var err error
 		models, err = client.ListModels(ctx, "both", true)
 		if err != nil {
@@ -59,85 +47,150 @@ func ValidateConfig(ctx context.Context, client *Client, prof *profile.Profile) 
 		}
 	}
 
-	// Update model counts per provider.
-	goCount := 0
-	zenCount := 0
-	for _, m := range models {
-		switch m.Subscription {
-		case "go":
-			goCount++
-		case "zen":
-			zenCount++
-		case "both":
-			goCount++
-			zenCount++
-		}
-	}
-	result.Providers[0].Models = goCount + zenCount
-
-	// 3. Get recommendations to compare against.
+	// Provider status and recommendations consume the same catalog. OpenRouter
+	// remains an enrichment source and is never treated as execution access.
+	result.Providers = providerValidationStatus(client, prof, models)
 	_, recs, err := RecommendConfig(ctx, client, prof, nil)
 	if err != nil {
 		return nil, fmt.Errorf("generating recommendations: %w", err)
 	}
 
-	// 4. For each agent, check if recommended model is available and optimal.
 	modelIndex := make(map[string]EnrichedModel, len(models))
 	for _, m := range models {
 		modelIndex[m.OCID] = m
 	}
-
-	score := 0
+	assignments, assignmentSourceAvailable := readCurrentAssignments(client)
 	maxScore := len(recs)
+	score := 0
 
 	for _, rec := range recs {
-		check := AgentCheck{
-			Agent:        rec.Agent,
-			CurrentModel: rec.Model,
-		}
-
-		if rec.Model == "" {
+		assigned, hasAssignment := assignments[rec.Agent]
+		check := AgentCheck{Agent: rec.Agent, CurrentModel: assigned}
+		m, available := modelIndex[rec.OCID]
+		switch {
+		case rec.Model == "":
 			check.Status = "error"
 			check.Suggestion = "No hay modelo disponible con benchmarks para este agente"
-		} else if rec.Model != "" {
-			m, ok := modelIndex[rec.OCID]
-			if !ok {
-				check.Status = "warning"
-				check.Suggestion = fmt.Sprintf("Modelo %s recomendado pero no encontrado en modelos disponibles", rec.Model)
-			} else {
-				// Check if there's a clearly better option for critical roles.
+		case !available:
+			check.Status = "warning"
+			check.Suggestion = fmt.Sprintf("Modelo %s recomendado pero no elegible para los providers configurados", rec.Model)
+		case !assignmentSourceAvailable || !hasAssignment:
+			check.Status = "warning"
+			check.Suggestion = "No se pudo verificar el modelo actualmente asignado"
+		default:
+			check.Status = "warning"
+			check.Suggestion = fmt.Sprintf("Modelo recomendado: %s", rec.Model)
+			if assigned == rec.OCID || assigned == rec.Model {
 				check.Status = "optimal"
 				check.Suggestion = rec.Reason
-
-				if rec.Criticidad == "CRÍTICO" {
-					// For critical roles, check if a higher-scoring model exists.
-					bestAlt := findBestAlternative(models, m, rec)
-					if bestAlt != nil {
-						check.ImprovementNote = fmt.Sprintf(
-							"Alternativa: %s (mejor relación calidad/precio)",
-							bestAlt.OCName,
-						)
-					}
-				}
+				score++
 			}
 		}
-
-		if check.Status == "optimal" {
-			score++
+		if rec.Criticidad == "CRÍTICO" && available {
+			if bestAlt := findBestAlternative(models, m, rec); bestAlt != nil {
+				check.ImprovementNote = fmt.Sprintf("Alternativa: %s (mejor relación calidad/precio)", bestAlt.OCName)
+			}
 		}
-
 		result.AgentChecks = append(result.AgentChecks, check)
 	}
 
-	// 5. Calculate score.
-	if maxScore > 0 {
+	result.ScoreEvaluated = assignmentSourceAvailable && maxScore > 0
+	if result.ScoreEvaluated {
 		result.Score = score * maxScorePoints / maxScore
 	}
-
-	// 6. Generate improvement suggestions.
 	result.Improvements = generateImprovements(result.Providers, models, recs)
-
 	return result, nil
+}
+
+func providerValidationStatus(client *Client, prof *profile.Profile, models []EnrichedModel) []ProviderStatusDetail {
+	counts := make(map[string]int)
+	configured := make(map[string]bool)
+	for _, model := range models {
+		provider := model.ProviderID
+		if provider == "" {
+			switch model.Subscription {
+			case "go":
+				provider = "opencode-go"
+			case "zen":
+				provider = "opencode-zen"
+			default:
+				provider = "opencode"
+			}
+		}
+		if !providerSelected(provider, prof) {
+			continue
+		}
+		counts[provider]++
+		configured[provider] = true
+	}
+	providers := make([]ProviderStatusDetail, 0, len(counts)+1)
+	for provider, count := range counts {
+		name := provider
+		switch provider {
+		case "opencode-go":
+			name = "OpenCode Go"
+		case "opencode-zen":
+			name = "OpenCode Zen"
+		case "opencode":
+			name = "OpenCode"
+		default:
+			name = deriveDiscoveredProviderName(provider)
+		}
+		providers = append(providers, ProviderStatusDetail{Name: name, Configured: configured[provider], Models: count})
+	}
+	providers = append(providers, ProviderStatusDetail{Name: "OpenRouter", Configured: client.ORAPIKey != ""})
+	sort.Slice(providers, func(i, j int) bool { return providers[i].Name < providers[j].Name })
+	return providers
+}
+
+func providerSelected(provider string, prof *profile.Profile) bool {
+	if prof == nil {
+		return true
+	}
+	matches := func(selection *profile.Selection) bool {
+		if selection == nil || len(selection.Providers) == 0 {
+			return true
+		}
+		for _, selected := range selection.Providers {
+			if strings.EqualFold(strings.TrimSpace(selected), provider) {
+				return true
+			}
+		}
+		return false
+	}
+	if matches(prof.Selection) {
+		return true
+	}
+	for _, role := range prof.Roles {
+		if matches(role.Selection) {
+			return true
+		}
+	}
+	return false
+}
+
+func readCurrentAssignments(client *Client) (map[string]string, bool) {
+	path := client.OpenCodeConfigPath
+	if path == "" {
+		path = detectConfigPath()
+	}
+	config, err := readExistingConfig(path)
+	if err != nil {
+		return nil, false
+	}
+	agents, ok := config["agent"].(map[string]any)
+	if !ok {
+		return nil, false
+	}
+	assignments := make(map[string]string)
+	for id, raw := range agents {
+		if agent, ok := raw.(map[string]any); ok {
+			if model, ok := agent["model"].(string); ok && model != "" {
+				assignments[id] = model
+			}
+		}
+	}
+	return assignments, true
 }
 
 // findBestAlternative looks for a better model for a critical role.
@@ -269,7 +322,11 @@ func FormatValidation(result *ValidationResult) string {
 		sb.WriteString("\n")
 	}
 
-	sb.WriteString(fmt.Sprintf("Score de configuración: %d/10\n\n", result.Score))
+	if result.ScoreEvaluated || result.Score != 0 {
+		sb.WriteString(fmt.Sprintf("Score de configuración: %d/10\n\n", result.Score))
+	} else {
+		sb.WriteString("Score de configuración: no evaluado (no se encontraron asignaciones autoritativas)\n\n")
+	}
 
 	if len(result.Improvements) > 0 {
 		sb.WriteString("Mejoras sugeridas:\n")

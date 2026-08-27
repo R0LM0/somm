@@ -448,11 +448,26 @@ func matchesProviderScope(m EnrichedModel, scope []string) bool {
 		return true
 	}
 	id := m.ProviderID
-	if id == "" {
-		id = implicitProviderID
+	if id != "" {
+		for _, s := range scope {
+			if strings.EqualFold(strings.TrimSpace(s), id) {
+				return true
+			}
+		}
+		return false
 	}
 	for _, s := range scope {
-		if strings.EqualFold(strings.TrimSpace(s), id) {
+		selected := strings.ToLower(strings.TrimSpace(s))
+		switch selected {
+		case "opencode-go":
+			if m.Subscription == "go" || m.Subscription == "both" {
+				return true
+			}
+		case "opencode-zen":
+			if m.Subscription == "zen" || m.Subscription == "both" {
+				return true
+			}
+		case implicitProviderID:
 			return true
 		}
 	}
