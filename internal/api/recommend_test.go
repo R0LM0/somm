@@ -1425,3 +1425,28 @@ func TestGentleAIPreset_SingleWeightBypassesNormalization(t *testing.T) {
 		t.Errorf("qnorm = %v, want 0 (normalization never engages for single-weight roles)", candidates[0].qnorm)
 	}
 }
+
+func TestFindTopModels_SingleCandidateDegradesGracefully(t *testing.T) {
+	role := profile.Role{ID: "single", Weights: map[string]float64{profile.MetricIntelligence: 1}}
+	models := []EnrichedModel{mkModel("only", float64Ptr(70), nil, nil, 1, 100000)}
+	top := findTopModels(models, role, map[string]int{}, map[string]string{}, nil)
+	if len(top) != 1 {
+		t.Fatalf("top candidates = %d, want 1", len(top))
+	}
+	rec := recommendationFromScored(role, top[0], nil, nil)
+	if rec.RunnerUp != nil || rec.ScoreBreakdown == nil {
+		t.Fatalf("single-candidate recommendation = %+v, want breakdown and no runner-up", rec)
+	}
+}
+
+func TestNoModelReason_NilSelectionDegradesGracefully(t *testing.T) {
+	role := profile.Role{ID: "empty", Weights: map[string]float64{profile.MetricIntelligence: 1}}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			t.Fatalf("noModelReason panicked for a role without candidates or Selection: %v", recovered)
+		}
+	}()
+	if got := noModelReason(nil, role, map[string]int{}, map[string]string{}, nil); got != genericNoModelReason {
+		t.Errorf("noModelReason() = %q, want %q", got, genericNoModelReason)
+	}
+}

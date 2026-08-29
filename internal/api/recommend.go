@@ -21,20 +21,67 @@ const maxScorePoints = 10
 // the cap is what makes "frequency" load-bearing (design Decision 2).
 const hSat = 200.0
 
+// MetricScore explains one weighted benchmark contribution to QRaw.
+type MetricScore struct {
+	Metric       string  `json:"metric"`
+	RawValue     float64 `json:"rawValue"`
+	Weight       float64 `json:"weight"`
+	Contribution float64 `json:"contribution"`
+}
+
+// DenominatorBreakdown explains the currency-specific denominator used by the
+// ranking comparator. Quota-only fields are omitted for USD candidates.
+type DenominatorBreakdown struct {
+	Currency        string  `json:"currency"`
+	Objective       string  `json:"objective"`
+	Value           float64 `json:"value"`
+	Derivation      string  `json:"derivation"`
+	Price           float64 `json:"price,omitempty"`
+	PMin            float64 `json:"pMin,omitempty"`
+	ReqPer5H        float64 `json:"reqPer5h,omitempty"`
+	FrequencyWeight float64 `json:"frequencyWeight,omitempty"`
+	HSat            float64 `json:"hSat,omitempty"`
+	Tabulated       bool    `json:"tabulated"`
+}
+
+// ScoreBreakdown is the versioned, additive explanation of a candidate's
+// ranking score. Version 1 is intentionally optional on existing DTOs so
+// consumers can ignore it without breaking older integrations.
+type ScoreBreakdown struct {
+	Version      int                  `json:"version"`
+	MetricValues []MetricScore        `json:"metricValues,omitempty"`
+	QRaw         float64              `json:"qraw"`
+	Denominator  DenominatorBreakdown `json:"denominator"`
+	FinalScore   float64              `json:"finalScore"`
+}
+
+// RecommendationCandidate identifies a ranked candidate and carries its
+// explainable score. It is used for the runner-up without changing the
+// existing recommendation fields.
+type RecommendationCandidate struct {
+	Model          string         `json:"model"`
+	OCID           string         `json:"ocId"`
+	Provider       string         `json:"provider"`
+	PriceInput     float64        `json:"priceInput"`
+	ScoreBreakdown ScoreBreakdown `json:"scoreBreakdown"`
+}
+
 // Recommendation is the output for a single agent role.
 type Recommendation struct {
-	Agent        string   `json:"agent"`
-	Criticidad   string   `json:"criticidad"`
-	Model        string   `json:"model"`
-	OCID         string   `json:"ocId"`
-	Provider     string   `json:"provider"`
-	PriceInput   float64  `json:"priceInput"`
-	PriceOutput  float64  `json:"priceOutput"`
-	Intelligence *float64 `json:"intelligence,omitempty"`
-	Coding       *float64 `json:"coding,omitempty"`
-	Agentic      *float64 `json:"agentic,omitempty"`
-	ContextLen   *int64   `json:"contextLength,omitempty"`
-	Reason       string   `json:"reason"`
+	Agent          string                   `json:"agent"`
+	Criticidad     string                   `json:"criticidad"`
+	Model          string                   `json:"model"`
+	OCID           string                   `json:"ocId"`
+	Provider       string                   `json:"provider"`
+	PriceInput     float64                  `json:"priceInput"`
+	PriceOutput    float64                  `json:"priceOutput"`
+	Intelligence   *float64                 `json:"intelligence,omitempty"`
+	Coding         *float64                 `json:"coding,omitempty"`
+	Agentic        *float64                 `json:"agentic,omitempty"`
+	ContextLen     *int64                   `json:"contextLength,omitempty"`
+	Reason         string                   `json:"reason"`
+	ScoreBreakdown *ScoreBreakdown          `json:"scoreBreakdown,omitempty"`
+	RunnerUp       *RecommendationCandidate `json:"runnerUp,omitempty"`
 }
 
 // ProviderStatus describes which providers are available.
@@ -197,6 +244,7 @@ type scoredModel struct {
 	qnorm    float64
 	price    float64
 	quota    float64
+	pMin     float64
 	hasQuota bool
 	reqPer5H float64
 }
@@ -255,8 +303,8 @@ func RecommendConfig(ctx context.Context, client *Client, prof *profile.Profile,
 	// Score models for each role and pick the best.
 	recs := make([]Recommendation, 0, len(roles))
 	for _, role := range roles {
-		best := findBestModel(models, role, assignmentCount, assignedFamily, plansTable)
-		if best == nil {
+		ranked := findTopModels(models, role, assignmentCount, assignedFamily, plansTable)
+		if len(ranked) == 0 {
 			recs = append(recs, Recommendation{
 				Agent:      role.ID,
 				Criticidad: role.Criticidad,
@@ -265,30 +313,15 @@ func RecommendConfig(ctx context.Context, client *Client, prof *profile.Profile,
 			continue
 		}
 
+		best := ranked[0]
 		assignmentCount[best.model.OCID]++
 		assignedFamily[role.ID] = familyOf(best.model)
 
-		var priceInput, priceOutput float64
-		if best.model.Pricing != nil {
-			priceInput = best.model.Pricing.Prompt * 1_000_000
-			priceOutput = best.model.Pricing.Completion * 1_000_000
+		var runnerUp *scoredModel
+		if len(ranked) > 1 {
+			runnerUp = &ranked[1]
 		}
-
-		rec := Recommendation{
-			Agent:        role.ID,
-			Criticidad:   role.Criticidad,
-			Model:        best.model.OCName,
-			OCID:         best.model.OCID,
-			Provider:     deriveProvider(best.model.OCID),
-			PriceInput:   priceInput,
-			PriceOutput:  priceOutput,
-			Intelligence: best.model.Benchmarks.Intelligence,
-			Coding:       best.model.Benchmarks.Coding,
-			Agentic:      best.model.Benchmarks.Agentic,
-			ContextLen:   best.model.ContextLength,
-			Reason:       buildReason(role, best, plansTable),
-		}
-		recs = append(recs, rec)
+		recs = append(recs, recommendationFromScored(role, best, runnerUp, plansTable))
 	}
 
 	// Sort by criticidad priority: CRÍTICO > ALTA > MEDIA > BAJA.
@@ -306,6 +339,17 @@ func RecommendConfig(ctx context.Context, client *Client, prof *profile.Profile,
 // constraints (min_context, max_input_price, requires, exclude_family_of)
 // are never relaxed.
 func findBestModel(models []EnrichedModel, role profile.Role, used map[string]int, assignedFamily map[string]string, plansTable *plans.Table) *scoredModel {
+	candidates := findTopModels(models, role, used, assignedFamily, plansTable)
+	if len(candidates) == 0 {
+		return nil
+	}
+	return &candidates[0]
+}
+
+// findTopModels returns candidates in the exact order used for recommendation
+// ranking. Keeping the ranked slice lets callers expose the runner-up without
+// duplicating scoring or changing the existing findBestModel contract.
+func findTopModels(models []EnrichedModel, role profile.Role, used map[string]int, assignedFamily map[string]string, plansTable *plans.Table) []scoredModel {
 	// First pass: try with max-2 constraint.
 	candidates := collectCandidates(models, role, used, 2, assignedFamily, plansTable)
 	if len(candidates) == 0 {
@@ -325,38 +369,74 @@ func findBestModel(models []EnrichedModel, role profile.Role, used map[string]in
 			}
 			return candidates[i].qraw > candidates[j].qraw
 		})
-		return &candidates[0]
+		return candidates
 	}
 
 	// Multi-metric roles also compute Qnorm as an internal comparison value.
 	// It never feeds the ratio below (design Decision 1 & 2).
 	computeNormalized(role, candidates)
 
-	// The comparator is selected per the role's effective objective
-	// (weighted-scoring spec, Requirement: Objective-Selected Comparator;
-	// design Decision 4). The denominator each comparator divides by is
-	// selected per the role's effective currency (weighted-scoring spec,
-	// Requirement: Currency-Selected Denominator) — "usd" resolves to
-	// price, unchanged from the pre-PR2a behavior (design Decision 1).
 	curr := effectiveCurrency(role)
 	switch objective(role) {
 	case profile.ObjectiveQuality:
 		sortByQuality(candidates, curr)
 	case profile.ObjectiveBudget:
-		// "budget" reuses the "value" comparator over the set already
-		// restricted to max_input_price by collectCandidates' existing
-		// hard-constraint pre-filter — no new filter code (design
-		// Decision 4; role-profiles spec, Requirement: Budget Objective
-		// Requires an Effective Ceiling guarantees this ceiling always
-		// exists whenever the effective objective is "budget").
 		sortByValue(candidates, curr)
-	default: // profile.ObjectiveValue, and the fallback for a nil Selection
-		// (a Role built directly, e.g. in tests, without going through
-		// profile.Load's merge pass).
+	default: // profile.ObjectiveValue, and the fallback for a nil Selection.
 		sortByValue(candidates, curr)
 	}
 
-	return &candidates[0]
+	return candidates
+}
+
+// recommendationFromScored projects the winner and optional runner-up into
+// the public recommendation DTO while preserving the existing fields.
+func recommendationFromScored(role profile.Role, best scoredModel, runnerUp *scoredModel, plansTable *plans.Table) Recommendation {
+	m := best.model
+	priceInput, priceOutput := 0.0, 0.0
+	if m.Pricing != nil {
+		priceInput = m.Pricing.Prompt * 1_000_000
+		priceOutput = m.Pricing.Completion * 1_000_000
+	}
+
+	rec := Recommendation{
+		Agent:          role.ID,
+		Criticidad:     role.Criticidad,
+		Model:          m.OCName,
+		OCID:           m.OCID,
+		Provider:       deriveProvider(m.OCID),
+		PriceInput:     priceInput,
+		PriceOutput:    priceOutput,
+		Intelligence:   m.Benchmarks.Intelligence,
+		Coding:         m.Benchmarks.Coding,
+		Agentic:        m.Benchmarks.Agentic,
+		ContextLen:     m.ContextLength,
+		Reason:         buildReason(role, &best, plansTable),
+		ScoreBreakdown: scoreBreakdownPtr(buildScoreBreakdown(role, best)),
+	}
+	if runnerUp != nil {
+		r := recommendationCandidate(role, *runnerUp)
+		rec.RunnerUp = &r
+	}
+	return rec
+}
+
+func recommendationCandidate(role profile.Role, candidate scoredModel) RecommendationCandidate {
+	priceInput := 0.0
+	if candidate.model.Pricing != nil {
+		priceInput = candidate.model.Pricing.Prompt * 1_000_000
+	}
+	return RecommendationCandidate{
+		Model:          candidate.model.OCName,
+		OCID:           candidate.model.OCID,
+		Provider:       deriveProvider(candidate.model.OCID),
+		PriceInput:     priceInput,
+		ScoreBreakdown: buildScoreBreakdown(role, candidate),
+	}
+}
+
+func scoreBreakdownPtr(breakdown ScoreBreakdown) *ScoreBreakdown {
+	return &breakdown
 }
 
 // objective returns the role's effective ranking objective, defaulting to
@@ -404,7 +484,7 @@ const scopeNoModelReason = "No model available within your configured provider s
 // is unchanged from pre-PR5 behavior.
 func noModelReason(models []EnrichedModel, role profile.Role, used map[string]int, assignedFamily map[string]string, plansTable *plans.Table) string {
 	scope := effectiveProviders(role)
-	if len(scope) == 0 {
+	if len(scope) == 0 || role.Selection == nil {
 		return genericNoModelReason
 	}
 
@@ -556,6 +636,62 @@ func qualityPriceRatio(c scoredModel, currency string) float64 {
 		return 0
 	}
 	return c.qraw / d
+}
+
+// buildScoreBreakdown captures the exact inputs used by the ranking
+// comparator. Metric order is fixed so text and JSON are deterministic even
+// though profile weights are stored in a map.
+func buildScoreBreakdown(role profile.Role, candidate scoredModel) ScoreBreakdown {
+	breakdown := ScoreBreakdown{Version: 1, QRaw: candidate.qraw}
+	for _, metric := range []string{profile.MetricIntelligence, profile.MetricCoding, profile.MetricAgentic} {
+		weight := role.Weights[metric]
+		if weight <= 0 {
+			continue
+		}
+		if raw := metricValue(candidate.model, metric); raw != nil {
+			breakdown.MetricValues = append(breakdown.MetricValues, MetricScore{
+				Metric:       metric,
+				RawValue:     *raw,
+				Weight:       weight,
+				Contribution: weight * *raw,
+			})
+		}
+	}
+
+	currency := effectiveCurrency(role)
+	objectiveName := objective(role)
+	denominator := DenominatorBreakdown{
+		Currency:  currency,
+		Objective: objectiveName,
+		Value:     denominatorOf(candidate, currency),
+	}
+	if currency == profile.CurrencyQuota {
+		denominator.FrequencyWeight = profile.FrequencyWeight(role.Frequency)
+		denominator.HSat = hSat
+		if candidate.hasQuota {
+			denominator.Tabulated = true
+			denominator.ReqPer5H = candidate.reqPer5H
+			denominator.Derivation = "H_sat / min(reqPer5h / frequencyWeight, H_sat)"
+		} else {
+			denominator.PMin = candidate.pMin
+			denominator.Derivation = "price / P_min fallback for untabulated model"
+		}
+	} else {
+		denominator.Price = candidate.price
+		denominator.Derivation = "input price per 1M tokens"
+	}
+	breakdown.Denominator = denominator
+
+	switch {
+	case objectiveName == profile.ObjectiveQuality:
+		breakdown.FinalScore = candidate.qraw
+	case len(role.Weights) == 0:
+		// Empty-weight roles retain their established price-minimizing rank.
+		breakdown.FinalScore = candidate.price
+	default:
+		breakdown.FinalScore = qualityPriceRatio(candidate, currency)
+	}
+	return breakdown
 }
 
 // collectCandidates builds scored models for a role that pass the hard
@@ -712,6 +848,7 @@ func resolveQuotaDenominators(candidates []scoredModel, role profile.Role, plans
 		// Fallback: bridge onto the same bounded scale as tabulated
 		// candidates via price/P_min instead of a raw, unscaled usd price.
 		candidates[i].hasQuota = false
+		candidates[i].pMin = pMin
 		if pMin > 0 {
 			candidates[i].quota = candidates[i].price / pMin
 		}
@@ -909,6 +1046,41 @@ func buildReason(role profile.Role, best *scoredModel, plansTable *plans.Table) 
 	}
 }
 
+func writeScoreBreakdown(sb *strings.Builder, indent string, breakdown ScoreBreakdown) {
+	sb.WriteString(fmt.Sprintf("%sScore breakdown: final score %.3f (Qraw %.3f)\n", indent, breakdown.FinalScore, breakdown.QRaw))
+	d := breakdown.Denominator
+	if d.Currency == profile.CurrencyQuota {
+		if d.Tabulated {
+			sb.WriteString(fmt.Sprintf("%s  Denominator: quota/%s %.3f (req/5h %.3f / frequencyWeight %.3f, H_sat %.1f; %s)\n", indent, d.Objective, d.Value, d.ReqPer5H, d.FrequencyWeight, d.HSat, d.Derivation))
+		} else {
+			sb.WriteString(fmt.Sprintf("%s  Denominator: quota/%s %.3f (price/P_min, P_min %.3f; %s)\n", indent, d.Objective, d.Value, d.PMin, d.Derivation))
+		}
+	} else {
+		sb.WriteString(fmt.Sprintf("%s  Denominator: usd/%s %.3f (price; %s)\n", indent, d.Objective, d.Value, d.Derivation))
+	}
+	for _, metric := range breakdown.MetricValues {
+		sb.WriteString(fmt.Sprintf("%s  %s: %.3f × %.3f = %.3f\n", indent, metric.Metric, metric.RawValue, metric.Weight, metric.Contribution))
+	}
+}
+
+func writeRunnerUpBreakdown(sb *strings.Builder, indent string, runnerUp *RecommendationCandidate) {
+	if runnerUp == nil {
+		return
+	}
+	d := runnerUp.ScoreBreakdown.Denominator
+	sb.WriteString(fmt.Sprintf("%sRunner-up: %s — final score %.3f (Qraw %.3f; %s/%s denominator %.3f)\n", indent, runnerUp.Model, runnerUp.ScoreBreakdown.FinalScore, runnerUp.ScoreBreakdown.QRaw, d.Currency, d.Objective, d.Value))
+	if d.Currency == profile.CurrencyQuota {
+		if d.Tabulated {
+			sb.WriteString(fmt.Sprintf("%s  Denominator: req/5h %.3f / frequencyWeight %.3f, H_sat %.1f (%s)\n", indent, d.ReqPer5H, d.FrequencyWeight, d.HSat, d.Derivation))
+		} else {
+			sb.WriteString(fmt.Sprintf("%s  Denominator: price/P_min, P_min %.3f (%s)\n", indent, d.PMin, d.Derivation))
+		}
+	}
+	for _, metric := range runnerUp.ScoreBreakdown.MetricValues {
+		sb.WriteString(fmt.Sprintf("%s  %s: %.3f × %.3f = %.3f\n", indent, metric.Metric, metric.RawValue, metric.Weight, metric.Contribution))
+	}
+}
+
 // FormatRecommendations returns a formatted text block for MCP output.
 func FormatRecommendations(providers []ProviderStatus, recs []Recommendation) string {
 	var sb strings.Builder
@@ -965,6 +1137,10 @@ func FormatRecommendations(providers []ProviderStatus, recs []Recommendation) st
 		}
 
 		sb.WriteString(fmt.Sprintf("  Provider: %s\n", r.Provider))
+		if r.ScoreBreakdown != nil {
+			writeScoreBreakdown(&sb, "  ", *r.ScoreBreakdown)
+			writeRunnerUpBreakdown(&sb, "    ", r.RunnerUp)
+		}
 		sb.WriteString(fmt.Sprintf("  Por qué: %s\n\n", r.Reason))
 	}
 
