@@ -52,7 +52,7 @@ func (c *Client) fetchOC(ctx context.Context, rawURL, label string) ([]OCModel, 
 	if !ok {
 		return c.fetchOCUncached(ctx, rawURL, label)
 	}
-	return fetchHTTPModels(c.modelCache(), key, func() ([]OCModel, error) {
+	return fetchHTTPModels(ctx, c.modelCache(), key, func() ([]OCModel, error) {
 		return c.fetchOCUncached(ctx, rawURL, label)
 	})
 }
@@ -110,7 +110,7 @@ func (c *Client) fetchOpenRouter(ctx context.Context, rawURL string) ([]ORModel,
 	if !ok {
 		return c.fetchOpenRouterUncached(ctx, rawURL)
 	}
-	return fetchHTTPModels(c.modelCache(), key, func() ([]ORModel, error) {
+	return fetchHTTPModels(ctx, c.modelCache(), key, func() ([]ORModel, error) {
 		return c.fetchOpenRouterUncached(ctx, rawURL)
 	})
 }

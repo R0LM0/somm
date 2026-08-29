@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -146,5 +147,119 @@ func TestCacheKeysDoNotExposeAPIKey(t *testing.T) {
 		if strings.Contains(key, secret) {
 			t.Fatalf("cache key contains API key: %q", key)
 		}
+	}
+}
+
+func TestHTTPModelCacheDoesNotCacheContextErrors(t *testing.T) {
+	cache := newHTTPModelCache(time.Now)
+	key, _ := httpCacheKey("https://example.com/models")
+
+	var calls int32
+	fetchCanceled := func() (any, error) {
+		atomic.AddInt32(&calls, 1)
+		return nil, context.Canceled
+	}
+	_, err := cache.get(context.Background(), key, fetchCanceled)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("first fetch err = %v, want context.Canceled", err)
+	}
+	if len(cache.entries) != 0 {
+		t.Fatalf("cache should not store context.Canceled, entries=%v", cache.entries)
+	}
+	// Second call must re-invoke fetch, not serve cached error.
+	atomic.StoreInt32(&calls, 0)
+	fetchOK := func() (any, error) {
+		atomic.AddInt32(&calls, 1)
+		return []OCModel{{ID: "ok"}}, nil
+	}
+	val, err := cache.get(context.Background(), key, fetchOK)
+	if err != nil {
+		t.Fatalf("second fetch err = %v, want nil", err)
+	}
+	if atomic.LoadInt32(&calls) != 1 {
+		t.Fatalf("second fetch calls = %d, want 1 (no cache hit on canceled error)", atomic.LoadInt32(&calls))
+	}
+	if val == nil {
+		t.Fatal("second fetch returned nil value")
+	}
+
+	// DeadlineExceeded must also not be cached.
+	cache2 := newHTTPModelCache(time.Now)
+	_, err = cache2.get(context.Background(), key, func() (any, error) { return nil, context.DeadlineExceeded })
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("DeadlineExceeded err = %v, want context.DeadlineExceeded", err)
+	}
+	if len(cache2.entries) != 0 {
+		t.Fatalf("cache should not store DeadlineExceeded, entries=%v", cache2.entries)
+	}
+
+	// RateLimitError must also not be cached (transient 429).
+	cache3 := newHTTPModelCache(time.Now)
+	rateErr := &RateLimitError{Provider: "opencode", Kind: "rate_limit", StatusCode: 429}
+	_, err = cache3.get(context.Background(), key, func() (any, error) { return nil, rateErr })
+	var rateTarget *RateLimitError
+	if !errors.As(err, &rateTarget) {
+		t.Fatalf("rate limit err = %v, want RateLimitError", err)
+	}
+	if len(cache3.entries) != 0 {
+		t.Fatalf("cache should not store RateLimitError, entries=%v", cache3.entries)
+	}
+}
+
+func TestHTTPModelCacheSingleFlightContextCancelDoesNotCancelLeader(t *testing.T) {
+	cache := newHTTPModelCache(time.Now)
+	key, _ := httpCacheKey("https://example.com/models")
+
+	release := make(chan struct{})
+	leaderDone := make(chan struct{})
+	fetch := func() (any, error) {
+		<-release
+		close(leaderDone)
+		return []OCModel{{ID: "leader"}}, nil
+	}
+
+	// Start leader goroutine.
+	leaderRes := make(chan any, 1)
+	leaderErr := make(chan error, 1)
+	go func() {
+		v, err := cache.get(context.Background(), key, fetch)
+		leaderRes <- v
+		leaderErr <- err
+	}()
+
+	// Give leader time to register inFlight.
+	time.Sleep(50 * time.Millisecond)
+
+	// Waiter with canceled context should return quickly without canceling leader.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := cache.get(ctx, key, func() (any, error) { t.Fatal("waiter fetch should not be called"); return nil, nil })
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("waiter err = %v, want context.Canceled", err)
+	}
+	// Leader must still be in-flight.
+	select {
+	case <-leaderDone:
+		t.Fatal("leader finished prematurely; waiter cancel should not cancel leader")
+	default:
+	}
+
+	close(release)
+	select {
+	case <-leaderDone:
+	case <-time.After(time.Second):
+		t.Fatal("leader did not finish after release")
+	}
+	if err := <-leaderErr; err != nil {
+		t.Fatalf("leader err = %v, want nil", err)
+	}
+	if v := <-leaderRes; v == nil {
+		t.Fatal("leader value is nil")
+	}
+
+	// Subsequent fetch after leader completes should be cache hit.
+	val, err := cache.get(context.Background(), key, func() (any, error) { t.Fatal("should be cache hit"); return nil, nil })
+	if err != nil || val == nil {
+		t.Fatalf("cache hit after leader val=%v err=%v", val, err)
 	}
 }

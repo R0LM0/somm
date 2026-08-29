@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1011,20 +1012,55 @@ func TestFetchOCRateLimitClassification(t *testing.T) {
 }
 
 func TestFetchOpenRouterRateLimitProvider(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusTooManyRequests)
-		_, _ = w.Write([]byte(`{"error":"rate limited"}`))
-	}))
-	defer srv.Close()
-
-	client := &Client{HTTPClient: http.DefaultClient, ORAPIKey: "or-secret"}
-	_, err := client.fetchOpenRouter(context.Background(), srv.URL+"/models?token=or-secret")
-	var rateErr *RateLimitError
-	if !errors.As(err, &rateErr) {
-		t.Fatalf("error = %T %v, want RateLimitError", err, err)
+	now := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
+	tests := []struct {
+		name       string
+		body       string
+		retryAfter string
+		wantKind   string
+		wantAfter  time.Duration
+	}{
+		{name: "seconds", body: `{"error":"slow down"}`, retryAfter: "120", wantKind: "rate_limit", wantAfter: 2 * time.Minute},
+		{name: "http date", body: `{"error":"slow down"}`, retryAfter: now.Add(90 * time.Second).Format(http.TimeFormat), wantKind: "rate_limit", wantAfter: 90 * time.Second},
+		{name: "absent header", body: `{"error":"slow down"}`, wantKind: "rate_limit"},
+		{name: "quota exhaustion", body: `{"error":"insufficient credits; quota exceeded"}`, wantKind: "quota"},
 	}
-	if rateErr.Provider != "openrouter" {
-		t.Errorf("Provider = %q, want openrouter", rateErr.Provider)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				atomic.AddInt32(&calls, 1)
+				if tt.retryAfter != "" {
+					w.Header().Set("Retry-After", tt.retryAfter)
+				}
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer srv.Close()
+
+			client := &Client{
+				HTTPClient: http.DefaultClient,
+				ORAPIKey:   "or-secret",
+				httpNow:    func() time.Time { return now },
+			}
+			_, err := client.fetchOpenRouter(context.Background(), srv.URL+"/models?token=or-secret")
+			if err == nil {
+				t.Fatal("fetchOpenRouter returned nil error")
+			}
+			var rateErr *RateLimitError
+			if !errors.As(err, &rateErr) {
+				t.Fatalf("error = %T %v, want RateLimitError", err, err)
+			}
+			if rateErr.Provider != "openrouter" || rateErr.Kind != tt.wantKind || rateErr.StatusCode != http.StatusTooManyRequests {
+				t.Fatalf("RateLimitError = %#v, want provider=openrouter kind=%q status=429", rateErr, tt.wantKind)
+			}
+			if rateErr.RetryAfter != tt.wantAfter {
+				t.Errorf("RetryAfter = %v, want %v", rateErr.RetryAfter, tt.wantAfter)
+			}
+			if got := atomic.LoadInt32(&calls); got != 1 {
+				t.Errorf("upstream calls = %d, want 1", got)
+			}
+		})
 	}
 }
 
@@ -1044,6 +1080,54 @@ func TestFetchOC500RetriesOnce(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&calls); got != 2 {
 		t.Errorf("upstream calls = %d, want 2", got)
+	}
+}
+
+type leakingDoTransport struct {
+	secret string
+}
+
+func (t *leakingDoTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return nil, fmt.Errorf("Get %q: net error secret=%s", req.URL.String(), t.secret)
+}
+
+func TestFetchOC_RetryRedactsDoError(t *testing.T) {
+	const secret = "oc-super-secret"
+	const user = "bob"
+	const pass = "s3cr3t"
+	rawURL := fmt.Sprintf("https://%s:%s@example.com/models?api_key=%s#frag", user, pass, secret)
+
+	client := &Client{
+		HTTPClient: &http.Client{Transport: &leakingDoTransport{secret: secret}},
+		OCAPIKey:   secret,
+	}
+	// Ensure cache is bypassed for this custom URL shape so Do is hit.
+	t.Setenv("SOMM_HTTP_CACHE", "off")
+
+	_, err := client.fetchOC(context.Background(), rawURL, "Test")
+	if err == nil {
+		t.Fatal("fetchOC returned nil error")
+	}
+	msg := err.Error()
+	for _, leak := range []string{secret, user, pass, "api_key", "frag"} {
+		if strings.Contains(msg, leak) {
+			t.Errorf("redacted Do error leaks %q: %q", leak, msg)
+		}
+	}
+	if strings.Contains(msg, "bob@") || strings.Contains(msg, "s3cr3t@") {
+		t.Errorf("redacted Do error still contains userinfo: %q", msg)
+	}
+	// Must preserve wrapping for callers using errors.As / errors.Is.
+	var redacted *redactedHTTPError
+	if !errors.As(err, &redacted) {
+		t.Fatalf("errors.As should find redactedHTTPError, got %T", err)
+	}
+	// The underlying transport error must remain reachable via errors.Is / Unwrap.
+	if !errors.Is(err, redacted.err) {
+		t.Error("redactedHTTPError should wrap original transport error (errors.Is)")
+	}
+	if redacted.err == nil || !strings.Contains(redacted.err.Error(), secret) {
+		t.Error("wrapped original error should still contain raw secret (redaction only on message)")
 	}
 }
 

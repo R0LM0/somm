@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 )
@@ -48,6 +49,10 @@ func TestParseRetryAfter(t *testing.T) {
 		{name: "http date in future", value: now.Add(90 * time.Second).Format(http.TimeFormat), want: 90 * time.Second},
 		{name: "http date in past", value: now.Add(-90 * time.Second).Format(http.TimeFormat), want: 0},
 		{name: "invalid value", value: "soon", want: 0},
+		{name: "huge seconds clamped", value: "9999999", want: maxRetryAfter},
+		{name: "http date far future clamped", value: now.Add(24 * time.Hour).Format(http.TimeFormat), want: maxRetryAfter},
+		{name: "seconds exactly at cap", value: "300", want: 5 * time.Minute},
+		{name: "seconds over cap by one", value: "301", want: maxRetryAfter},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -106,5 +111,32 @@ func TestRedactHTTPErrorStripsQueryAndSecrets(t *testing.T) {
 	}
 	if redactHTTPError(nil, "https://api.example.com") != nil {
 		t.Error("redactHTTPError(nil) should return nil")
+	}
+}
+
+func TestRedactHTTPErrorStripsUserInfo(t *testing.T) {
+	const secret = "s3cr3t"
+	rawURL := "https://bob:s3cr3t@host/path?api_key=" + secret
+	inner := fmt.Errorf("Get %q: dial error %s", rawURL, secret)
+	err := redactHTTPError(inner, rawURL, secret)
+
+	got := err.Error()
+	for _, leak := range []string{"bob", "s3cr3t", "api_key", secret} {
+		if leak != "" && strings.Contains(got, leak) {
+			t.Errorf("redacted message leaks %q: %q", leak, got)
+		}
+	}
+	if !strings.Contains(got, "https://host/path") {
+		t.Errorf("redacted message should contain sanitized URL https://host/path, got %q", got)
+	}
+	if strings.Contains(got, "bob@") || strings.Contains(got, "s3cr3t@") {
+		t.Errorf("redacted message still contains userinfo: %q", got)
+	}
+	var redacted *redactedHTTPError
+	if !errors.As(err, &redacted) {
+		t.Fatalf("errors.As should find redactedHTTPError, got %T", err)
+	}
+	if !errors.Is(err, inner) {
+		t.Error("redactedHTTPError should wrap the original error via errors.Is")
 	}
 }

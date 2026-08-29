@@ -58,6 +58,9 @@ func parseRetryAfter(value string, now time.Time) time.Duration {
 		return 0
 	}
 	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil && seconds >= 0 {
+		if seconds > int64(maxRetryAfter/time.Second) {
+			return maxRetryAfter
+		}
 		return time.Duration(seconds) * time.Second
 	}
 	when, err := http.ParseTime(value)
@@ -65,6 +68,9 @@ func parseRetryAfter(value string, now time.Time) time.Duration {
 		return 0
 	}
 	if delay := when.Sub(now); delay > 0 {
+		if delay > maxRetryAfter {
+			return maxRetryAfter
+		}
 		return delay
 	}
 	return 0
@@ -86,11 +92,42 @@ func redactHTTPError(err error, rawURL string, secrets ...string) error {
 	message := err.Error()
 	if parsed, parseErr := url.Parse(rawURL); parseErr == nil {
 		safe := *parsed
+		safe.User = nil
 		safe.RawQuery = ""
 		safe.ForceQuery = false
 		safe.Fragment = ""
-		message = strings.ReplaceAll(message, parsed.String(), safe.String())
-		message = strings.ReplaceAll(message, rawURL, safe.String())
+		safeStr := safe.String()
+		// Replace the most common exact forms first.
+		message = strings.ReplaceAll(message, parsed.String(), safeStr)
+		message = strings.ReplaceAll(message, parsed.Redacted(), safeStr)
+		message = strings.ReplaceAll(message, rawURL, safeStr)
+		// Transport/url.Error may render the password as *** or xxxxx; handle those variants too.
+		if parsed.User != nil {
+			if user := parsed.User.Username(); user != "" {
+				if pwd, hasPwd := parsed.User.Password(); hasPwd {
+					starURL := *parsed
+					starURL.User = url.UserPassword(user, "***")
+					message = strings.ReplaceAll(message, starURL.String(), safeStr)
+					// Go's url.URL.Redacted uses xxxxx which is already covered via Redacted(),
+					// but also handle any leftover user:***@ patterns that weren't matched exactly.
+					message = strings.ReplaceAll(message, user+":***@", "")
+					message = strings.ReplaceAll(message, user+":xxxxx@", "")
+					message = strings.ReplaceAll(message, pwd, "[REDACTED]")
+				}
+				message = strings.ReplaceAll(message, user, "[REDACTED]")
+			}
+		}
+		// Ensure no query/fragment remnants from URL that escaped exact replacement (e.g. encoded forms).
+		// After the URL replacements above the safe URL contains no query/fragment/userinfo, so any
+		// remaining "?..." or "#..." attached to the host is a leak of the original URL's query.
+		// We strip them defensively: the safe URL is exactly safeStr, so we don't need the original.
+		if parsed.RawQuery != "" {
+			message = strings.ReplaceAll(message, "?"+parsed.RawQuery, "")
+			message = strings.ReplaceAll(message, parsed.RawQuery, "[REDACTED]")
+		}
+		if parsed.Fragment != "" {
+			message = strings.ReplaceAll(message, "#"+parsed.Fragment, "")
+		}
 	}
 	return &redactedHTTPError{err: err, message: redactSecrets(message, secrets...)}
 }

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/url"
 	"sync"
@@ -11,6 +12,11 @@ const (
 	httpCacheSuccessTTL  = 5 * time.Minute
 	httpCacheFailureTTL  = 60 * time.Second
 	httpCacheDisabledEnv = "SOMM_HTTP_CACHE"
+	// maxRetryAfter caps Retry-After values to avoid unbounded client waits
+	// or overflow. 5m is ~ max legitimate provider backoff; larger values
+	// are almost certainly clock-skew or abuse and should not block callers
+	// for hours. Clamping keeps retry budgets predictable.
+	maxRetryAfter = 5 * time.Minute
 )
 
 type httpCacheEntry struct {
@@ -63,7 +69,7 @@ func (c *Client) httpNowValue() time.Time {
 	return time.Now()
 }
 
-func (c *httpModelCache) get(key string, fetch func() (any, error)) (any, error) {
+func (c *httpModelCache) get(ctx context.Context, key string, fetch func() (any, error)) (any, error) {
 	now := c.now()
 
 	c.mu.Lock()
@@ -80,8 +86,12 @@ func (c *httpModelCache) get(key string, fetch func() (any, error)) (any, error)
 	}
 	if call := c.inFlight[key]; call != nil {
 		c.mu.Unlock()
-		<-call.done
-		return call.value, call.err
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-call.done:
+			return call.value, call.err
+		}
 	}
 
 	call := &httpCacheCall{done: make(chan struct{})}
@@ -91,6 +101,23 @@ func (c *httpModelCache) get(key string, fetch func() (any, error)) (any, error)
 	value, err := fetch()
 
 	c.mu.Lock()
+	// Do not cache context cancellation or rate-limit signals: they are
+	// per-call or transient and would poison the cache for 60s.
+	if err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		delete(c.inFlight, key)
+		call.value, call.err = value, err
+		c.mu.Unlock()
+		close(call.done)
+		return value, err
+	}
+	var rateLimitErr *RateLimitError
+	if err != nil && errors.As(err, &rateLimitErr) {
+		delete(c.inFlight, key)
+		call.value, call.err = value, err
+		c.mu.Unlock()
+		close(call.done)
+		return value, err
+	}
 	c.entries[key] = httpCacheEntry{observedAt: c.now(), value: value, err: err}
 	delete(c.inFlight, key)
 	call.value, call.err = value, err
@@ -99,8 +126,8 @@ func (c *httpModelCache) get(key string, fetch func() (any, error)) (any, error)
 	return value, err
 }
 
-func fetchHTTPModels[T any](cache *httpModelCache, key string, fetch func() ([]T, error)) ([]T, error) {
-	value, err := cache.get(key, func() (any, error) {
+func fetchHTTPModels[T any](ctx context.Context, cache *httpModelCache, key string, fetch func() ([]T, error)) ([]T, error) {
+	value, err := cache.get(ctx, key, func() (any, error) {
 		return fetch()
 	})
 	if err != nil {
