@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -42,50 +43,84 @@ func (c *Client) httpClient() *http.Client {
 	return defaultHTTPClient
 }
 
-// fetchOC performs a GET request to an OpenCode models endpoint and returns
-// the decoded model list. It expects a JSON object with a "data" field or a
-// JSON array directly. Retries once on 5xx or network errors.
-func (c *Client) fetchOC(ctx context.Context, url, label string) ([]OCModel, error) {
+// fetchOC performs a cached GET request to an OpenCode models endpoint.
+func (c *Client) fetchOC(ctx context.Context, rawURL, label string) ([]OCModel, error) {
+	if os.Getenv(httpCacheDisabledEnv) == "off" {
+		return c.fetchOCUncached(ctx, rawURL, label)
+	}
+	key, ok := httpCacheKey(rawURL)
+	if !ok {
+		return c.fetchOCUncached(ctx, rawURL, label)
+	}
+	return fetchHTTPModels(c.modelCache(), key, func() ([]OCModel, error) {
+		return c.fetchOCUncached(ctx, rawURL, label)
+	})
+}
+
+func (c *Client) fetchOCUncached(ctx context.Context, rawURL, label string) ([]OCModel, error) {
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if err != nil {
-			return nil, err
+			return nil, redactHTTPError(err, rawURL, c.OCAPIKey)
 		}
 		req.Header.Set("Authorization", "Bearer "+c.OCAPIKey)
 
 		resp, err := c.httpClient().Do(req)
 		if err != nil {
-			lastErr = err
+			lastErr = redactHTTPError(err, rawURL, c.OCAPIKey)
 			continue
 		}
-		defer resp.Body.Close()
 
+		if resp.StatusCode == http.StatusTooManyRequests {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<10))
+			_ = resp.Body.Close()
+			return nil, &RateLimitError{
+				Provider:   "opencode",
+				Kind:       classifyRateLimit(string(body)),
+				RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), c.httpNowValue()),
+				StatusCode: resp.StatusCode,
+			}
+		}
 		if resp.StatusCode >= 500 {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<10))
-			lastErr = fmt.Errorf("OpenCode %s API returned %d: %s — %s", label, resp.StatusCode, http.StatusText(resp.StatusCode), strings.TrimSpace(string(body)))
+			_ = resp.Body.Close()
+			lastErr = fmt.Errorf("OpenCode %s API returned %d: %s — %s", label, resp.StatusCode, http.StatusText(resp.StatusCode), redactSecrets(strings.TrimSpace(string(body)), c.OCAPIKey))
 			continue
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<10))
-			return nil, fmt.Errorf("OpenCode %s API returned %d: %s — %s", label, resp.StatusCode, http.StatusText(resp.StatusCode), strings.TrimSpace(string(body)))
+			_ = resp.Body.Close()
+			return nil, fmt.Errorf("OpenCode %s API returned %d: %s — %s", label, resp.StatusCode, http.StatusText(resp.StatusCode), redactSecrets(strings.TrimSpace(string(body)), c.OCAPIKey))
 		}
 
-		return decodeBody[OCModel](resp.Body, "OpenCode")
+		models, decodeErr := decodeBody[OCModel](resp.Body, "OpenCode")
+		_ = resp.Body.Close()
+		return models, decodeErr
 	}
 	return nil, lastErr
 }
 
-// fetchOpenRouter performs a GET request to an OpenRouter models endpoint and
-// returns the decoded model list. It expects a JSON object with a "data" field
-// or a JSON array directly. Authorization is only sent when an API key is set.
-// Retries once on 5xx or network errors.
-func (c *Client) fetchOpenRouter(ctx context.Context, url string) ([]ORModel, error) {
+// fetchOpenRouter performs a cached GET request to an OpenRouter models endpoint.
+func (c *Client) fetchOpenRouter(ctx context.Context, rawURL string) ([]ORModel, error) {
+	if os.Getenv(httpCacheDisabledEnv) == "off" {
+		return c.fetchOpenRouterUncached(ctx, rawURL)
+	}
+	key, ok := httpCacheKey(rawURL)
+	if !ok {
+		return c.fetchOpenRouterUncached(ctx, rawURL)
+	}
+	return fetchHTTPModels(c.modelCache(), key, func() ([]ORModel, error) {
+		return c.fetchOpenRouterUncached(ctx, rawURL)
+	})
+}
+
+func (c *Client) fetchOpenRouterUncached(ctx context.Context, rawURL string) ([]ORModel, error) {
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if err != nil {
-			return nil, err
+			return nil, redactHTTPError(err, rawURL, c.ORAPIKey)
 		}
 		for k, v := range BuildOpenRouterHeaders(c.ORAPIKey) {
 			req.Header[k] = v
@@ -93,22 +128,35 @@ func (c *Client) fetchOpenRouter(ctx context.Context, url string) ([]ORModel, er
 
 		resp, err := c.httpClient().Do(req)
 		if err != nil {
-			lastErr = err
+			lastErr = redactHTTPError(err, rawURL, c.ORAPIKey)
 			continue
 		}
-		defer resp.Body.Close()
 
+		if resp.StatusCode == http.StatusTooManyRequests {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<10))
+			_ = resp.Body.Close()
+			return nil, &RateLimitError{
+				Provider:   "openrouter",
+				Kind:       classifyRateLimit(string(body)),
+				RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), c.httpNowValue()),
+				StatusCode: resp.StatusCode,
+			}
+		}
 		if resp.StatusCode >= 500 {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<10))
-			lastErr = fmt.Errorf("OpenRouter API returned %d: %s — %s", resp.StatusCode, http.StatusText(resp.StatusCode), strings.TrimSpace(string(body)))
+			_ = resp.Body.Close()
+			lastErr = fmt.Errorf("OpenRouter API returned %d: %s — %s", resp.StatusCode, http.StatusText(resp.StatusCode), redactSecrets(strings.TrimSpace(string(body)), c.ORAPIKey))
 			continue
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<10))
-			return nil, fmt.Errorf("OpenRouter API returned %d: %s — %s", resp.StatusCode, http.StatusText(resp.StatusCode), strings.TrimSpace(string(body)))
+			_ = resp.Body.Close()
+			return nil, fmt.Errorf("OpenRouter API returned %d: %s — %s", resp.StatusCode, http.StatusText(resp.StatusCode), redactSecrets(strings.TrimSpace(string(body)), c.ORAPIKey))
 		}
 
-		return decodeBody[ORModel](resp.Body, "OpenRouter")
+		models, decodeErr := decodeBody[ORModel](resp.Body, "OpenRouter")
+		_ = resp.Body.Close()
+		return models, decodeErr
 	}
 	return nil, lastErr
 }

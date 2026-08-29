@@ -1,6 +1,10 @@
 package api
 
-import "net/http"
+import (
+	"net/http"
+	"sync"
+	"time"
+)
 
 // OCModel is an OpenCode model entry as returned by the OpenCode API.
 type OCModel struct {
@@ -147,4 +151,8 @@ type Client struct {
 	// reading OpenCode's own ~/.cache/opencode/models.json cache (production
 	// behavior); tests inject a fake or a no-op, mirroring Discoverer above.
 	ReferencePricer ReferencePricer
+
+	httpCacheMu sync.Mutex
+	httpCache   *httpModelCache
+	httpNow     func() time.Time
 }
