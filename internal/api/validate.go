@@ -27,11 +27,13 @@ type ProviderStatusDetail struct {
 
 // AgentCheck reports validation status for a single agent role.
 type AgentCheck struct {
-	Agent           string `json:"agent"`
-	CurrentModel    string `json:"currentModel"`
-	Status          string `json:"status"` // "optimal", "warning", "error"
-	Suggestion      string `json:"suggestion"`
-	ImprovementNote string `json:"improvementNote,omitempty"`
+	Agent           string                   `json:"agent"`
+	CurrentModel    string                   `json:"currentModel"`
+	Status          string                   `json:"status"` // "optimal", "warning", "error"
+	Suggestion      string                   `json:"suggestion"`
+	ImprovementNote string                   `json:"improvementNote,omitempty"`
+	ScoreBreakdown  *ScoreBreakdown          `json:"scoreBreakdown,omitempty"`
+	RunnerUp        *RecommendationCandidate `json:"runnerUp,omitempty"`
 }
 
 // ValidateConfig analyzes the current configuration and returns a validation result.
@@ -65,7 +67,12 @@ func ValidateConfig(ctx context.Context, client *Client, prof *profile.Profile) 
 
 	for _, rec := range recs {
 		assigned, hasAssignment := assignments[rec.Agent]
-		check := AgentCheck{Agent: rec.Agent, CurrentModel: assigned}
+		check := AgentCheck{
+			Agent:          rec.Agent,
+			CurrentModel:   assigned,
+			ScoreBreakdown: rec.ScoreBreakdown,
+			RunnerUp:       rec.RunnerUp,
+		}
 		m, available := modelIndex[rec.OCID]
 		switch {
 		case rec.Model == "":
@@ -315,6 +322,10 @@ func FormatValidation(result *ValidationResult) string {
 		}
 
 		sb.WriteString(fmt.Sprintf("  %s %s\n", icon, check.Suggestion))
+		if check.ScoreBreakdown != nil {
+			writeScoreBreakdown(&sb, "  ", *check.ScoreBreakdown)
+			writeRunnerUpBreakdown(&sb, "    ", check.RunnerUp)
+		}
 
 		if check.ImprovementNote != "" {
 			sb.WriteString(fmt.Sprintf("  💡 %s\n", check.ImprovementNote))

@@ -680,7 +680,9 @@ func registerValidateConfig(server *mcp.Server, client *api.Client, prof *profil
 
 Detects configured API providers, lists available models, and evaluates
 whether the current setup provides the best quality/price for each agent role.
-Returns a configuration score and concrete improvement suggestions.
+Returns a configuration score and concrete improvement suggestions. For each
+optimal assignment, it also includes the selected model's score breakdown and
+runner-up with benchmark contributions and denominator derivation.
 
 Use this to quickly assess if your setup is complete or if adding more
 API keys would improve recommendations.`,
@@ -775,7 +777,9 @@ Agent roles evaluated:
 3. Review (4R): risk, readability, reliability, resilience, refuter
 4. Judgment Day: judge-a, judge-b, fix-agent
 
-Pass specific roles to filter recommendations. Omit for the complete set.`,
+Pass specific roles to filter recommendations. Omit for the complete set.
+
+Each recommendation includes an explainable score breakdown for the selected model and runner-up: benchmark values, weights, contributions, denominator derivation, and final ranking score.`,
 		InputSchema: recommendConfigSchema(),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in recommendConfigInput) (*mcp.CallToolResult, any, error) {
 		providers, recs, err := api.RecommendConfig(ctx, client, prof, in.Roles)

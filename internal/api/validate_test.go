@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/R0LM0/somm/v2/internal/profile"
 )
 
 func TestValidateConfig_MissingOCKey(t *testing.T) {
@@ -77,6 +79,11 @@ func TestValidateConfig_WithMockModels(t *testing.T) {
 	// Verify agent checks.
 	if len(result.AgentChecks) != len(prof.Roles) {
 		t.Fatalf("expected %d agent checks, got %d", len(prof.Roles), len(result.AgentChecks))
+	}
+	for _, check := range result.AgentChecks {
+		if check.Status == "optimal" && check.ScoreBreakdown == nil {
+			t.Errorf("optimal agent %q is missing its recommendation score breakdown", check.Agent)
+		}
 	}
 
 	// Verify score is in range.
@@ -188,6 +195,20 @@ func TestFormatValidation(t *testing.T) {
 				CurrentModel: "DeepSeek V4 Pro",
 				Status:       "optimal",
 				Suggestion:   "Mejor relación calidad/precio",
+				ScoreBreakdown: &ScoreBreakdown{
+					MetricValues: []MetricScore{{Metric: profile.MetricIntelligence, RawValue: 80, Weight: 1, Contribution: 80}},
+					QRaw:         80,
+					Denominator:  DenominatorBreakdown{Currency: profile.CurrencyUSD, Objective: profile.ObjectiveValue, Value: 2, Derivation: "input price per 1M tokens"},
+					FinalScore:   40,
+				},
+				RunnerUp: &RecommendationCandidate{
+					Model: "Runner Model",
+					ScoreBreakdown: ScoreBreakdown{
+						QRaw:        70,
+						Denominator: DenominatorBreakdown{Currency: profile.CurrencyUSD, Objective: profile.ObjectiveValue, Value: 2},
+						FinalScore:  35,
+					},
+				},
 			},
 			{
 				Agent:        "sdd-apply",
@@ -210,6 +231,9 @@ func TestFormatValidation(t *testing.T) {
 	}
 	if !contains(text, "orchestrator (DeepSeek V4 Pro):") {
 		t.Errorf("missing orchestrator in output")
+	}
+	if !contains(text, "intelligence: 80.000 × 1.000 = 80.000") || !contains(text, "Runner-up: Runner Model") {
+		t.Errorf("missing recommendation breakdown in output:\n%s", text)
 	}
 	if !contains(text, "Score de configuración: 7/10") {
 		t.Errorf("missing score in output")
