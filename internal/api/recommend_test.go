@@ -42,8 +42,112 @@ func mustPreset(t *testing.T) *profile.Profile {
 func TestRecommendConfig_MissingOCKey(t *testing.T) {
 	client := &Client{OCAPIKey: "", ORAPIKey: ""}
 	_, _, err := RecommendConfig(context.Background(), client, mustPreset(t), nil)
-	if err != ErrOCKeyMissing {
-		t.Fatalf("expected ErrOCKeyMissing, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "No models fetched") {
+		t.Fatalf("expected no-model discovery error, got %v", err)
+	}
+}
+
+func TestRecommendationCarriesExecutableModelRef(t *testing.T) {
+	role := profile.Role{ID: "role", Criticidad: "ALTA", Description: "desc"}
+	model := mkProviderModel("openai", "OpenAI", "openai/gpt-5.6", float64Ptr(80), 2)
+	model.ModelRef = "openai/gpt-5.6"
+	best := scoredModel{model: model, qraw: 80, price: 2}
+
+	rec := recommendationFromScored(role, best, &scoredModel{model: mkProviderModel("kimi-for-coding", "Kimi For Coding", "kimi-for-coding/kimi-k2", float64Ptr(70), 1), qraw: 70, price: 1}, nil)
+	if rec.ModelRef != "openai/gpt-5.6" || rec.Provider != "OpenAI" {
+		t.Fatalf("recommendation = %+v, want executable ref and provider", rec)
+	}
+	if rec.RunnerUp == nil || rec.RunnerUp.ModelRef != "kimi-for-coding/kimi-k2" {
+		t.Fatalf("runner-up = %+v, want executable model ref", rec.RunnerUp)
+	}
+}
+
+func TestExecutableModelRefNamesHTTPModelsBySubscription(t *testing.T) {
+	tests := []struct {
+		name         string
+		subscription string
+		want         string
+	}{
+		{name: "Go-only catalog", subscription: "go", want: "opencode-go/grok-4.5"},
+		{name: "Zen-only catalog", subscription: "zen", want: "opencode-zen/grok-4.5"},
+		{name: "shared catalog deterministically exports Go", subscription: "both", want: "opencode-go/grok-4.5"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			model := EnrichedModel{OCID: "grok-4.5", Subscription: tt.subscription}
+			if got := executableModelRef(model); got != tt.want {
+				t.Fatalf("executableModelRef(%+v) = %q, want %q", model, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestMatchesProviderScopeAliases(t *testing.T) {
+	tests := []struct {
+		name  string
+		model EnrichedModel
+		scope []string
+		want  bool
+	}{
+		{name: "OpenCode Go display alias", model: mkProviderModel("opencode-go", "OpenCode Go", "opencode-go/grok-4.5", nil, 1), scope: []string{"OpenCode Go"}, want: true},
+		{name: "OpenCode Zen case insensitive", model: mkProviderModel("opencode-zen", "OpenCode Zen", "opencode-zen/grok-4.5", nil, 1), scope: []string{"OPENCODE-ZEN"}, want: true},
+		{name: "OpenAI display alias", model: mkProviderModel("openai", "OpenAI", "openai/gpt-5.6", nil, 1), scope: []string{"OpenAI"}, want: true},
+		{name: "Kimi display alias", model: mkProviderModel("kimi-for-coding", "Kimi For Coding", "kimi-for-coding/kimi-k2", nil, 1), scope: []string{"Kimi For Coding"}, want: true},
+		{name: "native Zen model is excluded from Go alias", model: func() EnrichedModel {
+			m := mkModel("grok-4.5", nil, nil, nil, 1, 100000)
+			m.Subscription = "zen"
+			return m
+		}(), scope: []string{"OpenCode Go"}, want: false},
+		{name: "empty scope includes all", model: mkProviderModel("openai", "OpenAI", "openai/gpt-5.6", nil, 1), scope: nil, want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := matchesProviderScope(tt.model, tt.scope); got != tt.want {
+				t.Fatalf("matchesProviderScope(%+v, %v) = %v, want %v", tt.model, tt.scope, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestMergeProviderStatusesDeduplicatesCanonicalProviders(t *testing.T) {
+	client := &Client{}
+	discovered := []ProviderStatus{
+		{Name: "OpenCode Go", Configured: true, Ranked: true},
+		{Name: "OpenCode Zen", Configured: true, Ranked: true},
+		{Name: "OpenAI", Configured: true, Ranked: true},
+		{Name: "Kimi For Coding", Configured: true, Ranked: true},
+	}
+
+	got := mergeProviderStatuses(client, discovered)
+	counts := make(map[string]int, len(got))
+	configured := make(map[string]bool, len(got))
+	for _, status := range got {
+		key := canonicalProviderID(status.Name)
+		counts[key]++
+		configured[key] = status.Configured
+	}
+	for _, provider := range []string{"opencode-go", "opencode-zen", "openai", "kimi-for-coding", "openrouter"} {
+		if counts[provider] != 1 {
+			t.Errorf("provider %q appears %d times, want exactly once", provider, counts[provider])
+		}
+	}
+	if !configured["opencode-go"] {
+		t.Error("discovered OpenCode Go must be reported as configured")
+	}
+}
+
+func TestQuotaRankingUsesBareModelSlugForNamespacedModel(t *testing.T) {
+	role := profile.Role{ID: "quota", Weights: map[string]float64{profile.MetricIntelligence: 1}, Selection: &profile.Selection{Currency: profile.CurrencyQuota}}
+	model := mkProviderModel("opencode-go", "OpenCode Go", "opencode-go/grok-4.5", float64Ptr(80), 2)
+	model.ModelSlug = "grok-4.5"
+	model.ModelRef = "opencode-go/grok-4.5"
+	plansTable := &plans.Table{Models: map[string]plans.ModelPlan{
+		"grok-4.5": {Shape: plans.Shape{Input: 1}, TierUSD: 1},
+	}}
+
+	candidates := collectCandidates([]EnrichedModel{model}, role, map[string]int{}, 2, map[string]string{}, plansTable)
+	if len(candidates) != 1 || !candidates[0].hasQuota {
+		t.Fatalf("candidates = %+v, want namespaced model resolved through bare quota slug", candidates)
 	}
 }
 
@@ -520,6 +624,9 @@ func mkProviderModel(providerID, providerName, ocID string, intelligence *float6
 	m.ProviderID = providerID
 	m.ProviderName = providerName
 	m.ModelSlug = ocID
+	if i := strings.LastIndex(m.ModelSlug, "/"); i >= 0 {
+		m.ModelSlug = m.ModelSlug[i+1:]
+	}
 	return m
 }
 

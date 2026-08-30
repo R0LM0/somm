@@ -93,7 +93,12 @@ func readExistingConfig(path string) (map[string]any, error) {
 func applyModelUpdates(config map[string]any, recs []Recommendation) []ConfigChange {
 	changes := make([]ConfigChange, 0, len(recs))
 
-	agents, ok := config["agents"]
+	agents, ok := config["agent"]
+	if !ok {
+		// Accept the pre-OpenCode spelling as a compatibility fallback, but
+		// never let it override the real singular agent configuration.
+		agents, ok = config["agents"]
+	}
 	if !ok || agents == nil {
 		// No agents block — create nothing, just report what would change.
 		for _, r := range recs {
@@ -102,7 +107,7 @@ func applyModelUpdates(config map[string]any, recs []Recommendation) []ConfigCha
 			}
 			changes = append(changes, ConfigChange{
 				Agent:    r.Agent,
-				NewModel: r.OCID,
+				NewModel: recommendationModelRef(r),
 				Applied:  false,
 			})
 		}
@@ -117,7 +122,7 @@ func applyModelUpdates(config map[string]any, recs []Recommendation) []ConfigCha
 			}
 			changes = append(changes, ConfigChange{
 				Agent:    r.Agent,
-				NewModel: r.OCID,
+				NewModel: recommendationModelRef(r),
 				Applied:  false,
 			})
 		}
@@ -131,7 +136,7 @@ func applyModelUpdates(config map[string]any, recs []Recommendation) []ConfigCha
 
 		change := ConfigChange{
 			Agent:    r.Agent,
-			NewModel: r.OCID,
+			NewModel: recommendationModelRef(r),
 		}
 
 		agentCfg, ok := agentsMap[r.Agent]
@@ -153,12 +158,19 @@ func applyModelUpdates(config map[string]any, recs []Recommendation) []ConfigCha
 			change.OldModel = old
 		}
 
-		agentMap["model"] = r.OCID
+		agentMap["model"] = recommendationModelRef(r)
 		change.Applied = true
 		changes = append(changes, change)
 	}
 
 	return changes
+}
+
+func recommendationModelRef(r Recommendation) string {
+	if r.ModelRef != "" {
+		return r.ModelRef
+	}
+	return r.OCID
 }
 
 // FormatExportResult builds the user-facing text output for export_config.

@@ -21,7 +21,9 @@ const (
 	orURL    = "https://openrouter.ai/api/v1/models"
 )
 
-// ErrOCKeyMissing is returned when an OpenCode API key is required but absent.
+// ErrOCKeyMissing is retained for compatibility with callers that used the
+// former key-preflight sentinel. ListModels now attempts local discovery first
+// and does not return this error before doing so.
 var ErrOCKeyMissing = errors.New("OPENCODE_API_KEY not set in environment")
 
 // NewClient creates a Client. A nil HTTPClient is interpreted as
@@ -181,31 +183,26 @@ func decodeBody[T any](r io.Reader, source string) ([]T, error) {
 	return obj.Data, nil
 }
 
-// ListModels fetches models from the requested OpenCode subscription(s). When
-// subscription is "both" the Go and Zen requests run in parallel. Identical
-// ocId values are merged with subscription set to "both". If enrich is true and
-// an OpenRouter API key is available, models are cross-referenced with
-// OpenRouter benchmarks. OpenRouter failures are logged and ignored so the
-// original models are still returned.
+// ListModels fetches models from the requested OpenCode subscription(s) and
+// always attempts local provider discovery. HTTP fetching is skipped when the
+// OpenCode API key is absent, allowing discovery-only catalogs. If enrich is
+// true, models are cross-referenced with OpenRouter benchmarks; failures are
+// logged and ignored so the available catalog is still returned.
 func (c *Client) ListModels(ctx context.Context, subscription string, enrich bool) ([]EnrichedModel, error) {
-	if c.OCAPIKey == "" {
-		return nil, ErrOCKeyMissing
-	}
-
 	var goModels, zenModels []OCModel
 	var goErr, zenErr error
 	var discovered []DiscoveredModel
 	var discErr error
 	var wg sync.WaitGroup
 
-	if subscription == "go" || subscription == "both" {
+	if c.OCAPIKey != "" && (subscription == "go" || subscription == "both") {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			goModels, goErr = c.fetchOC(ctx, ocGoURL, "Go")
 		}()
 	}
-	if subscription == "zen" || subscription == "both" {
+	if c.OCAPIKey != "" && (subscription == "zen" || subscription == "both") {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -259,16 +256,15 @@ func (c *Client) ListModels(ctx context.Context, subscription string, enrich boo
 		addModels(zenModels, "zen")
 	}
 
-	if len(seen) == 0 {
-		return nil, errors.New("No models fetched — both subscriptions may have failed")
-	}
-
 	models := make([]EnrichedModel, 0, len(seen))
 	for _, m := range seen {
 		models = append(models, *m)
 	}
 
 	models = mergeDiscovered(models, discovered)
+	if len(models) == 0 {
+		return nil, errors.New("No models fetched — both subscriptions may have failed")
+	}
 	models = applyReferencePricing(c.referencePricer(), models)
 
 	if enrich {
@@ -316,28 +312,27 @@ func mergeKey(providerID, slug string) string {
 	return providerID + "/" + slug
 }
 
-// normalizeDiscoveredProviderID canonicalizes the CLI's opencode-family
-// providerIDs to "opencode" so a CLI-discovered OpenCode-hosted model merges
-// with (and CLI-price-overwrites) its OC Go/Zen-sourced counterpart. Every
-// other providerID (openai, kimi-for-coding, ...) passes through unchanged
-// (design D5).
+// normalizeDiscoveredProviderID canonicalizes provider IDs without collapsing
+// distinct OpenCode providers. Keeping opencode-go and opencode-zen separate is
+// required for executable provider/model references and provider scoping.
 func normalizeDiscoveredProviderID(providerID string) string {
-	switch strings.ToLower(providerID) {
-	case "opencode", "opencode-go", "opencode-zen":
-		return "opencode"
-	default:
-		return providerID
-	}
+	return strings.ToLower(strings.TrimSpace(providerID))
 }
 
-// deriveDiscoveredProviderName renders a human-readable name for a
-// (normalized) CLI providerID. "opencode" gets the same display name used
-// elsewhere in this package; anything else is title-cased word-by-word on
-// its dash separators (design does not specify a lookup table for arbitrary
-// CLI providerIDs, unlike the OC-model-ID prefix table in provider.go).
+// deriveDiscoveredProviderName renders a human-readable name for a discovered
+// provider ID, retaining the product names used by OpenCode's CLI.
 func deriveDiscoveredProviderName(providerID string) string {
-	if providerID == "opencode" {
+	switch providerID {
+	case "opencode":
 		return "OpenCode"
+	case "opencode-go":
+		return "OpenCode Go"
+	case "opencode-zen":
+		return "OpenCode Zen"
+	case "openai":
+		return "OpenAI"
+	case "kimi-for-coding":
+		return "Kimi For Coding"
 	}
 	words := strings.Split(providerID, "-")
 	for i, w := range words {
@@ -347,15 +342,13 @@ func deriveDiscoveredProviderName(providerID string) string {
 }
 
 // mergeDiscovered merges CLI-discovered models into models built from OC
-// Go/Zen (design Data Flow: Discoverer -> mergeDiscovered ->
-// enrichWithOpenRouter). HTTP-sourced (OC Go/Zen) entries implicitly carry
-// ProviderID "opencode" for dedupe purposes (design D5). A discovered model
-// whose mergeKey collides with an existing entry overwrites that entry's
-// pricing and sets PriceSource (design D6) instead of appending a duplicate;
-// otherwise it becomes a new entry, namespaced by provider unless its
-// (normalized) ProviderID is "opencode" (design D5's OCID rule). Called with
-// an empty/nil discovered slice, models is returned unchanged (Requirement:
-// Behavior Unchanged When Discovery Is Absent).
+// Go/Zen. HTTP-sourced entries implicitly use ProviderID "opencode" for
+// dedupe purposes. Discovered provider IDs remain distinct, and every
+// discovered entry receives an executable providerID/modelSlug ModelRef. A
+// discovered model whose mergeKey collides with an existing entry overwrites
+// that entry's pricing and sets PriceSource; otherwise it becomes a new,
+// provider-namespaced entry. Called with an empty/nil discovered slice, models
+// is returned unchanged.
 func mergeDiscovered(models []EnrichedModel, discovered []DiscoveredModel) []EnrichedModel {
 	byKey := make(map[string]int, len(models))
 	for i := range models {
@@ -381,6 +374,7 @@ func mergeDiscovered(models []EnrichedModel, discovered []DiscoveredModel) []Enr
 			m.ProviderID = providerID
 			m.ProviderName = providerName
 			m.ModelSlug = dm.ID
+			m.ModelRef = providerID + "/" + dm.ID
 			m.Pricing = pricing
 			m.PriceSource = "opencode-cli"
 			if dm.ContextLength != nil {
@@ -404,6 +398,7 @@ func mergeDiscovered(models []EnrichedModel, discovered []DiscoveredModel) []Enr
 			ProviderID:    providerID,
 			ProviderName:  providerName,
 			ModelSlug:     dm.ID,
+			ModelRef:      providerID + "/" + dm.ID,
 			Pricing:       pricing,
 			ContextLength: dm.ContextLength,
 			PriceSource:   "opencode-cli",

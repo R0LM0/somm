@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -103,13 +104,17 @@ type EnrichedModel struct {
 	Subscription  string          `json:"subscription"`
 	Reasoning     *ModelReasoning `json:"reasoning"`
 
-	// ProviderID, ProviderName, ModelSlug, and PriceSource are populated only
+	// ProviderID, ProviderName, ModelSlug, ModelRef, and PriceSource are populated only
 	// for models touched by local `opencode` CLI discovery (design D5/D6/D7).
-	// All four are omitempty so output stays byte-identical to today's shape
+	// All five are omitempty so output stays byte-identical to today's shape
 	// when discovery is absent (design Migration/Rollout).
 	ProviderID   string `json:"providerId,omitempty"`
 	ProviderName string `json:"providerName,omitempty"`
 	ModelSlug    string `json:"modelSlug,omitempty"`
+	// ModelRef is the executable OpenCode reference (provider/model) for a
+	// model reported by local CLI discovery. It is separate from OCID so
+	// existing consumers can keep using the legacy identifier.
+	ModelRef string `json:"modelRef,omitempty"`
 	// PriceSource is "opencode-cli" once a CLI-sourced price has been applied;
 	// enrichWithOpenRouter MUST NOT overwrite Pricing while this is set
 	// (design D6 — the CLI's first-party price wins over the OpenRouter proxy
@@ -129,6 +134,36 @@ type EnrichedModel struct {
 	// above).
 	ReferenceInputPerM  *float64 `json:"referenceInputPerM,omitempty"`
 	ReferenceOutputPerM *float64 `json:"referenceOutputPerM,omitempty"`
+}
+
+func executableModelRef(m EnrichedModel) string {
+	if m.ModelRef != "" {
+		return m.ModelRef
+	}
+
+	slug := m.ModelSlug
+	if slug == "" {
+		slug = m.OCID
+		if i := strings.LastIndex(slug, "/"); i >= 0 {
+			slug = slug[i+1:]
+		}
+	}
+	if slug == "" {
+		return ""
+	}
+
+	providerID := m.ProviderID
+	if providerID == "" {
+		// HTTP catalog entries do not carry a provider ID. For a shared model,
+		// choose OpenCode Go deterministically so exports remain executable;
+		// callers that need Zen-only references receive opencode-zen.
+		if m.Subscription == "zen" {
+			providerID = "opencode-zen"
+		} else {
+			providerID = "opencode-go"
+		}
+	}
+	return providerID + "/" + slug
 }
 
 // Client is the HTTP client for OpenCode and OpenRouter APIs.

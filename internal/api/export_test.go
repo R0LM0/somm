@@ -61,8 +61,8 @@ func TestExportConfig_EmptyConfig(t *testing.T) {
 	if c.Agent != "sdd-apply" {
 		t.Errorf("agent = %q, want sdd-apply", c.Agent)
 	}
-	if c.NewModel != "deepseek-v4-pro" {
-		t.Errorf("newModel = %q, want deepseek-v4-pro", c.NewModel)
+	if c.NewModel != "opencode-go/deepseek-v4-pro" {
+		t.Errorf("newModel = %q, want opencode-go/deepseek-v4-pro", c.NewModel)
 	}
 	if c.Applied {
 		t.Error("change should not be applied when agent is missing from config")
@@ -133,8 +133,8 @@ func TestExportConfig_ExistingConfig(t *testing.T) {
 	if c.OldModel != "old-model" {
 		t.Errorf("oldModel = %q, want old-model", c.OldModel)
 	}
-	if c.NewModel != "deepseek-v4-pro" {
-		t.Errorf("newModel = %q, want deepseek-v4-pro", c.NewModel)
+	if c.NewModel != "opencode-go/deepseek-v4-pro" {
+		t.Errorf("newModel = %q, want opencode-go/deepseek-v4-pro", c.NewModel)
 	}
 
 	// Verify the JSON output preserves non-model fields.
@@ -145,8 +145,8 @@ func TestExportConfig_ExistingConfig(t *testing.T) {
 
 	agents := parsed["agents"].(map[string]any)
 	sddApply := agents["sdd-apply"].(map[string]any)
-	if sddApply["model"] != "deepseek-v4-pro" {
-		t.Errorf("model in output = %q, want deepseek-v4-pro", sddApply["model"])
+	if sddApply["model"] != "opencode-go/deepseek-v4-pro" {
+		t.Errorf("model in output = %q, want opencode-go/deepseek-v4-pro", sddApply["model"])
 	}
 	if sddApply["prompt"] != "keep this prompt" {
 		t.Errorf("prompt was overwritten: %v", sddApply["prompt"])
@@ -168,6 +168,35 @@ func TestExportConfig_ExistingConfig(t *testing.T) {
 	perms := parsed["permissions"].(map[string]any)
 	if perms["allow"] == nil {
 		t.Error("permissions.allow was removed")
+	}
+}
+
+func TestApplyModelUpdates_PrioritizesSingularAgentAndUsesModelRef(t *testing.T) {
+	config := map[string]any{
+		"agent": map[string]any{
+			"role": map[string]any{"model": "old-singular", "prompt": "keep"},
+		},
+		"agents": map[string]any{
+			"role": map[string]any{"model": "old-legacy"},
+		},
+		"permissions": map[string]any{"allow": []any{"bash"}},
+	}
+	recs := []Recommendation{{Agent: "role", Model: "Display Name", OCID: "legacy-id", ModelRef: "openai/gpt-5.6"}}
+
+	changes := applyModelUpdates(config, recs)
+	if len(changes) != 1 || !changes[0].Applied {
+		t.Fatalf("changes = %+v, want one applied singular-agent change", changes)
+	}
+	if changes[0].NewModel != "openai/gpt-5.6" {
+		t.Errorf("NewModel = %q, want ModelRef", changes[0].NewModel)
+	}
+	agent := config["agent"].(map[string]any)["role"].(map[string]any)
+	if agent["model"] != "openai/gpt-5.6" || agent["prompt"] != "keep" {
+		t.Errorf("singular agent = %+v, want only model changed", agent)
+	}
+	legacy := config["agents"].(map[string]any)["role"].(map[string]any)
+	if legacy["model"] != "old-legacy" {
+		t.Errorf("legacy agents block changed despite singular agent being present: %+v", legacy)
 	}
 }
 
