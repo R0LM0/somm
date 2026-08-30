@@ -40,13 +40,9 @@ type AgentCheck struct {
 func ValidateConfig(ctx context.Context, client *Client, prof *profile.Profile) (*ValidationResult, error) {
 	result := &ValidationResult{}
 
-	var models []EnrichedModel
-	if client.OCAPIKey != "" {
-		var err error
-		models, err = client.ListModels(ctx, "both", true)
-		if err != nil {
-			return nil, fmt.Errorf("fetching models: %w", err)
-		}
+	models, err := client.ListModels(ctx, "both", true)
+	if err != nil {
+		return nil, fmt.Errorf("fetching models: %w", err)
 	}
 
 	// Provider status and recommendations consume the same catalog. OpenRouter
@@ -87,7 +83,7 @@ func ValidateConfig(ctx context.Context, client *Client, prof *profile.Profile) 
 		default:
 			check.Status = "warning"
 			check.Suggestion = fmt.Sprintf("Modelo recomendado: %s", rec.Model)
-			if assigned == rec.OCID || assigned == rec.Model {
+			if assigned == rec.OCID || assigned == rec.Model || assigned == rec.ModelRef {
 				check.Status = "optimal"
 				check.Suggestion = rec.Reason
 				score++
@@ -159,7 +155,7 @@ func providerSelected(provider string, prof *profile.Profile) bool {
 			return true
 		}
 		for _, selected := range selection.Providers {
-			if strings.EqualFold(strings.TrimSpace(selected), provider) {
+			if canonicalProviderID(selected) == canonicalProviderID(provider) {
 				return true
 			}
 		}

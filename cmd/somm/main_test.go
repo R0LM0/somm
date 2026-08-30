@@ -293,3 +293,39 @@ func exeSuffix() string {
 	}
 	return ""
 }
+
+func TestNormalizeListModelsInput(t *testing.T) {
+	falseValue := false
+	trueValue := true
+	tests := []struct {
+		name       string
+		input      listModelsInput
+		wantSub    string
+		wantEnrich bool
+	}{
+		{name: "omitted arguments use both and enrich", input: listModelsInput{}, wantSub: "both", wantEnrich: true},
+		{name: "explicit false is preserved", input: listModelsInput{Subscription: "go", Enrich: &falseValue}, wantSub: "go", wantEnrich: false},
+		{name: "explicit true is preserved", input: listModelsInput{Subscription: "zen", Enrich: &trueValue}, wantSub: "zen", wantEnrich: true},
+		{name: "subscription stays unchanged", input: listModelsInput{Subscription: "both"}, wantSub: "both", wantEnrich: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			subscription, enrich := normalizeListModelsInput(tt.input)
+			if subscription != tt.wantSub || enrich != tt.wantEnrich {
+				t.Fatalf("normalizeListModelsInput(%+v) = %q, %v; want %q, %v", tt.input, subscription, enrich, tt.wantSub, tt.wantEnrich)
+			}
+		})
+	}
+}
+
+func TestListModelsSchemaDocumentsDefaults(t *testing.T) {
+	schema := listModelsSchema()
+	properties := schema["properties"].(map[string]any)
+	if properties["subscription"].(map[string]any)["default"] != "both" {
+		t.Error("subscription schema must default to both")
+	}
+	if properties["enrich"].(map[string]any)["default"] != true {
+		t.Error("enrich schema must default to true")
+	}
+}

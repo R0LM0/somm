@@ -309,10 +309,10 @@ func TestListModels(t *testing.T) {
 			},
 		},
 		{
-			name:       "missing OC key",
+			name:       "missing OC key without discovery has no models",
 			ocKey:      "",
 			sub:        "both",
-			wantErrMsg: "OPENCODE_API_KEY not set in environment",
+			wantErrMsg: "No models fetched — both subscriptions may have failed",
 		},
 		{
 			name:      "OC Go error returns Zen models",
@@ -426,9 +426,6 @@ func TestListModels(t *testing.T) {
 			if tt.wantErrMsg != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErrMsg) {
 					t.Fatalf("ListModels error = %v, want containing %q", err, tt.wantErrMsg)
-				}
-				if tt.wantErrMsg == "OPENCODE_API_KEY not set in environment" && !errors.Is(err, ErrOCKeyMissing) {
-					t.Errorf("ListModels error is not ErrOCKeyMissing: %v", err)
 				}
 				return
 			}
@@ -630,6 +627,9 @@ func TestListModels_MergesDiscoveredModels(t *testing.T) {
 	if discovered.ModelSlug != "kimi-k2" {
 		t.Errorf("ModelSlug = %q, want kimi-k2", discovered.ModelSlug)
 	}
+	if discovered.ModelRef != "kimi-for-coding/kimi-k2" {
+		t.Errorf("ModelRef = %q, want kimi-for-coding/kimi-k2", discovered.ModelRef)
+	}
 	if discovered.OCID != "kimi-for-coding/kimi-k2" {
 		t.Errorf("OCID = %q, want namespaced kimi-for-coding/kimi-k2 (ProviderID != opencode)", discovered.OCID)
 	}
@@ -715,49 +715,75 @@ func TestMergeDiscovered_DedupeKeyIsProviderIDPlusSlug(t *testing.T) {
 		{OCID: "gpt-5.6", OCName: "OpenAI 5.6", OCProvider: "OpenAI", Subscription: "go"},
 	}
 	discovered := []DiscoveredModel{
-		// opencode-go normalizes to "opencode" (D5) -> same mergeKey as the OC
-		// Go entry above ("opencode/gpt-5.6") -> merges in place, CLI price wins.
+		// OpenCode providers remain distinct from the legacy HTTP catalog and
+		// from each other.
 		{ProviderID: "opencode-go", ID: "gpt-5.6", Name: "GPT 5.6", InputPerM: 2, OutputPerM: 10},
-		// A different provider selling the same bare slug is a genuinely
-		// different purchase at a different price (D5) -> must NOT collide.
+		{ProviderID: "opencode-zen", ID: "gpt-5.6", Name: "GPT 5.6", InputPerM: 2.5, OutputPerM: 12},
 		{ProviderID: "openai", ID: "gpt-5.6", Name: "GPT 5.6", InputPerM: 3, OutputPerM: 15},
+		{ProviderID: "kimi-for-coding", ID: "kimi-k2", Name: "Kimi K2", InputPerM: 0.6, OutputPerM: 2.5},
 	}
 
 	got := mergeDiscovered(base, discovered)
 
-	if len(got) != 2 {
-		t.Fatalf("len(got) = %d, want 2 (merged OC entry + distinct openai entry)", len(got))
+	if len(got) != 5 {
+		t.Fatalf("len(got) = %d, want 5 (legacy entry plus four distinct providers)", len(got))
 	}
 
-	var mergedOC, newOpenAI *EnrichedModel
+	byProvider := make(map[string]EnrichedModel, len(got))
 	for i := range got {
-		switch got[i].ProviderID {
-		case "opencode":
-			mergedOC = &got[i]
-		case "openai":
-			newOpenAI = &got[i]
+		byProvider[got[i].ProviderID] = got[i]
+	}
+
+	for _, tt := range []struct {
+		provider string
+		slug     string
+		name     string
+		prompt   float64
+	}{
+		{provider: "opencode-go", slug: "gpt-5.6", name: "OpenCode Go", prompt: 2},
+		{provider: "opencode-zen", slug: "gpt-5.6", name: "OpenCode Zen", prompt: 2.5},
+		{provider: "openai", slug: "gpt-5.6", name: "OpenAI", prompt: 3},
+		{provider: "kimi-for-coding", slug: "kimi-k2", name: "Kimi For Coding", prompt: 0.6},
+	} {
+		m, ok := byProvider[tt.provider]
+		if !ok {
+			t.Fatalf("provider %q not found in merged catalog", tt.provider)
+		}
+		wantRef := tt.provider + "/" + tt.slug
+		if m.ModelRef != wantRef {
+			t.Errorf("%s ModelRef = %q, want %q", tt.provider, m.ModelRef, wantRef)
+		}
+		if m.OCID != wantRef {
+			t.Errorf("%s OCID = %q, want legacy-compatible namespaced %q", tt.provider, m.OCID, wantRef)
+		}
+		if m.ProviderName != tt.name {
+			t.Errorf("%s ProviderName = %q, want %q", tt.provider, m.ProviderName, tt.name)
+		}
+		if m.Pricing == nil || m.Pricing.Prompt != tt.prompt/1e6 {
+			t.Errorf("%s Pricing = %+v, want prompt=%v", tt.provider, m.Pricing, tt.prompt/1e6)
 		}
 	}
-	if mergedOC == nil {
-		t.Fatal("expected the OC Go entry to be merged in place (ProviderID normalized to opencode)")
-	}
-	if mergedOC.OCID != "gpt-5.6" {
-		t.Errorf("mergedOC.OCID = %q, want unchanged gpt-5.6 (bare slug, ProviderID==opencode)", mergedOC.OCID)
-	}
-	wantPrompt := 2.0 / 1e6
-	if mergedOC.PriceSource != "opencode-cli" || mergedOC.Pricing == nil || mergedOC.Pricing.Prompt != wantPrompt {
-		t.Errorf("mergedOC = priceSource=%q pricing=%+v, want opencode-cli / prompt=%v", mergedOC.PriceSource, mergedOC.Pricing, wantPrompt)
+}
+
+func TestListModels_DiscoveryOnlyWorksWithoutOCKey(t *testing.T) {
+	client := &Client{
+		Discoverer: fakeDiscoverer{models: []DiscoveredModel{
+			{ProviderID: "opencode-go", ID: "grok-4.5", Name: "Grok 4.5", InputPerM: 2, OutputPerM: 10},
+			{ProviderID: "openai", ID: "gpt-5.6", Name: "GPT 5.6", InputPerM: 3, OutputPerM: 12},
+		}},
 	}
 
-	if newOpenAI == nil {
-		t.Fatal("expected a distinct new entry for providerID=openai (D5: different purchase must not collide with OC Go)")
+	models, err := client.ListModels(context.Background(), "both", false)
+	if err != nil {
+		t.Fatalf("ListModels() error = %v, want discovery-only success", err)
 	}
-	if newOpenAI.OCID != "openai/gpt-5.6" {
-		t.Errorf("newOpenAI.OCID = %q, want namespaced openai/gpt-5.6", newOpenAI.OCID)
+	if len(models) != 2 {
+		t.Fatalf("len(models) = %d, want 2 discovered models", len(models))
 	}
-	wantOpenAIPrompt := 3.0 / 1e6
-	if newOpenAI.Pricing == nil || newOpenAI.Pricing.Prompt != wantOpenAIPrompt {
-		t.Errorf("newOpenAI.Pricing = %+v, want prompt=%v", newOpenAI.Pricing, wantOpenAIPrompt)
+	for _, model := range models {
+		if model.ModelRef != model.ProviderID+"/"+model.ModelSlug {
+			t.Errorf("model %s ModelRef = %q, want %s/%s", model.ProviderID, model.ModelRef, model.ProviderID, model.ModelSlug)
+		}
 	}
 }
 

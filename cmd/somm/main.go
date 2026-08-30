@@ -275,7 +275,7 @@ func run() error {
 		Version: version,
 		Title:   "Somm — Model Advisor MCP Server",
 	}, &mcp.ServerOptions{
-		Instructions: "Agent-Model Recommendation Advisor. Fetches available models from OpenCode subscriptions and OpenRouter benchmarks, reads agent selection criteria from the Gentle AI guide, and helps recommend the best model for each agent/sub-agent.",
+		Instructions: "Agent-Model Recommendation Advisor. Discovers locally configured OpenCode providers and catalogs Go/Zen models, uses OpenRouter only for optional benchmarks, reads agent selection criteria from the Gentle AI guide, and helps recommend the best model for each agent/sub-agent.",
 		InitializedHandler: func(context.Context, *mcp.InitializedRequest) {
 			// Log AFTER the JSON-RPC handshake completes — stderr before this point
 			// breaks MCP clients.
@@ -303,7 +303,19 @@ func run() error {
 
 type listModelsInput struct {
 	Subscription string `json:"subscription"`
-	Enrich       bool   `json:"enrich"`
+	Enrich       *bool  `json:"enrich"`
+}
+
+func normalizeListModelsInput(in listModelsInput) (subscription string, enrich bool) {
+	subscription = in.Subscription
+	if subscription == "" {
+		subscription = "both"
+	}
+	enrich = true
+	if in.Enrich != nil {
+		enrich = *in.Enrich
+	}
+	return subscription, enrich
 }
 
 func listModelsSchema() map[string]any {
@@ -314,12 +326,12 @@ func listModelsSchema() map[string]any {
 				"type":        "string",
 				"enum":        []string{"go", "zen", "both"},
 				"default":     "both",
-				"description": "Which OpenCode subscription(s) to query: go (paid), zen (free), or both",
+				"description": "Which OpenCode subscription catalog(s) to query: go (paid), zen (free), or both. Local CLI discovery also reports configured providers such as OpenAI and Kimi For Coding.",
 			},
 			"enrich": map[string]any{
 				"type":        "boolean",
 				"default":     true,
-				"description": "Cross-reference with OpenRouter for benchmarks and pricing",
+				"description": "Optionally enrich discovered models with OpenRouter benchmarks and pricing; OpenRouter is not treated as an executable provider",
 			},
 		},
 	}
@@ -329,11 +341,12 @@ func registerListModels(server *mcp.Server, client *api.Client) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:  "list_available_models",
 		Title: "List Available Models",
-		Description: `Fetch all available AI models from your OpenCode subscriptions (Go and/or Zen),
-cross-referenced with OpenRouter benchmarks when available.
+		Description: `Discover all locally configured OpenCode providers and fetch the requested Go/Zen catalogs,
+cross-referenced with OpenRouter benchmarks when available. OpenRouter is enrichment only, not an executable provider.
 
 Returns for each model:
 - ID, name, provider
+- Executable model reference as provider/model when available
 - Which subscription(s) it belongs to (go, zen, or both)
 - Pricing per 1M tokens (input/output) — from OpenRouter
 - Context length (max tokens)
@@ -343,7 +356,8 @@ Returns for each model:
 Use this tool FIRST to understand what models are available before making recommendations.`,
 		InputSchema: listModelsSchema(),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in listModelsInput) (*mcp.CallToolResult, any, error) {
-		models, err := client.ListModels(ctx, in.Subscription, in.Enrich)
+		subscription, enrich := normalizeListModelsInput(in)
+		models, err := client.ListModels(ctx, subscription, enrich)
 		if err != nil {
 			return errorResult(err), nil, nil
 		}
@@ -678,14 +692,14 @@ func registerValidateConfig(server *mcp.Server, client *api.Client, prof *profil
 		Title: "Validate Configuration",
 		Description: `Analyzes your current MCP server configuration and checks if it's optimal.
 
-Detects configured API providers, lists available models, and evaluates
+Discovers locally configured providers and API-backed catalogs, lists available models, and evaluates
 whether the current setup provides the best quality/price for each agent role.
 Returns a configuration score and concrete improvement suggestions. For each
 optimal assignment, it also includes the selected model's score breakdown and
 runner-up with benchmark contributions and denominator derivation.
 
-Use this to quickly assess if your setup is complete or if adding more
-API keys would improve recommendations.`,
+		Use this to quickly assess if your setup is complete or if adding more
+		provider credentials would improve recommendations.`,
 		InputSchema: validateConfigSchema(),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in validateConfigInput) (*mcp.CallToolResult, any, error) {
 		result, err := api.ValidateConfig(ctx, client, prof)
@@ -767,8 +781,8 @@ func registerRecommendConfig(server *mcp.Server, client *api.Client, prof *profi
 		Title: "Recommend Configuration",
 		Description: `Recommends the best model for each agent role based on your configured providers and model benchmarks.
 
-Detects which API keys are configured (OPENCODE_API_KEY, OPENROUTER_API_KEY),
-lists available models from your subscriptions, cross-references with OpenRouter
+Discovers local OpenCode provider credentials and configured API keys, lists available
+models from Go/Zen catalogs and local providers, cross-references with OpenRouter
 benchmarks, and recommends the optimal model per agent role using quality/price ratio.
 
 Agent roles evaluated:

@@ -61,6 +61,7 @@ type ScoreBreakdown struct {
 type RecommendationCandidate struct {
 	Model          string         `json:"model"`
 	OCID           string         `json:"ocId"`
+	ModelRef       string         `json:"modelRef,omitempty"`
 	Provider       string         `json:"provider"`
 	PriceInput     float64        `json:"priceInput"`
 	ScoreBreakdown ScoreBreakdown `json:"scoreBreakdown"`
@@ -72,6 +73,7 @@ type Recommendation struct {
 	Criticidad     string                   `json:"criticidad"`
 	Model          string                   `json:"model"`
 	OCID           string                   `json:"ocId"`
+	ModelRef       string                   `json:"modelRef,omitempty"`
 	Provider       string                   `json:"provider"`
 	PriceInput     float64                  `json:"priceInput"`
 	PriceOutput    float64                  `json:"priceOutput"`
@@ -147,14 +149,19 @@ func discoveredProviderStatuses(models []EnrichedModel) []ProviderStatus {
 	byID := make(map[string]*agg)
 	order := make([]string, 0)
 	for _, m := range models {
-		if m.ProviderID == "" {
+		id := canonicalProviderID(m.ProviderID)
+		if id == "" {
 			continue
 		}
-		a, ok := byID[m.ProviderID]
+		a, ok := byID[id]
 		if !ok {
-			a = &agg{name: m.ProviderName}
-			byID[m.ProviderID] = a
-			order = append(order, m.ProviderID)
+			name := m.ProviderName
+			if name == "" {
+				name = deriveDiscoveredProviderName(id)
+			}
+			a = &agg{name: name}
+			byID[id] = a
+			order = append(order, id)
 		}
 		if m.Pricing == nil {
 			continue
@@ -191,6 +198,38 @@ func discoveredProviderStatuses(models []EnrichedModel) []ProviderStatus {
 			}
 		}
 		statuses = append(statuses, st)
+	}
+	return statuses
+}
+
+func providerStatusKey(name string) string {
+	return canonicalProviderID(name)
+}
+
+func initialProviderStatuses(client *Client) []ProviderStatus {
+	return []ProviderStatus{
+		{Name: "OpenCode Go", Configured: client.OCAPIKey != "", Ranked: true},
+		{Name: "OpenRouter", Configured: client.ORAPIKey != "", Ranked: true},
+	}
+}
+
+func mergeProviderStatuses(client *Client, discovered []ProviderStatus) []ProviderStatus {
+	statuses := initialProviderStatuses(client)
+	byProvider := make(map[string]int, len(statuses)+len(discovered))
+	for i, status := range statuses {
+		byProvider[providerStatusKey(status.Name)] = i
+	}
+
+	for _, status := range discovered {
+		key := providerStatusKey(status.Name)
+		if i, ok := byProvider[key]; ok {
+			// Discovery is authoritative for a provider that it actually
+			// reports, including its configured/ranked status.
+			statuses[i] = status
+			continue
+		}
+		byProvider[key] = len(statuses)
+		statuses = append(statuses, status)
 	}
 	return statuses
 }
@@ -254,14 +293,7 @@ type scoredModel struct {
 // returns the list of provider statuses and recommendations sorted by
 // criticidad.
 func RecommendConfig(ctx context.Context, client *Client, prof *profile.Profile, roleFilter []string) ([]ProviderStatus, []Recommendation, error) {
-	providers := []ProviderStatus{
-		{Name: "OpenCode Go", Configured: client.OCAPIKey != "", Ranked: true},
-		{Name: "OpenRouter", Configured: client.ORAPIKey != "", Ranked: true},
-	}
-
-	if client.OCAPIKey == "" {
-		return providers, nil, ErrOCKeyMissing
-	}
+	providers := initialProviderStatuses(client)
 
 	// Fetch OpenCode models (both subscriptions) enriched with OpenRouter benchmarks.
 	models, err := client.ListModels(ctx, "both", true)
@@ -273,7 +305,7 @@ func RecommendConfig(ctx context.Context, client *Client, prof *profile.Profile,
 		return providers, nil, fmt.Errorf("no models available from configured providers")
 	}
 
-	providers = append(providers, discoveredProviderStatuses(models)...)
+	providers = mergeProviderStatuses(client, discoveredProviderStatuses(models))
 
 	roles := filterRoles(prof.Roles, roleFilter)
 	if len(roles) == 0 {
@@ -404,7 +436,8 @@ func recommendationFromScored(role profile.Role, best scoredModel, runnerUp *sco
 		Criticidad:     role.Criticidad,
 		Model:          m.OCName,
 		OCID:           m.OCID,
-		Provider:       deriveProvider(m.OCID),
+		ModelRef:       executableModelRef(m),
+		Provider:       providerName(m),
 		PriceInput:     priceInput,
 		PriceOutput:    priceOutput,
 		Intelligence:   m.Benchmarks.Intelligence,
@@ -429,7 +462,8 @@ func recommendationCandidate(role profile.Role, candidate scoredModel) Recommend
 	return RecommendationCandidate{
 		Model:          candidate.model.OCName,
 		OCID:           candidate.model.OCID,
-		Provider:       deriveProvider(candidate.model.OCID),
+		ModelRef:       executableModelRef(candidate.model),
+		Provider:       providerName(candidate.model),
 		PriceInput:     priceInput,
 		ScoreBreakdown: buildScoreBreakdown(role, candidate),
 	}
@@ -519,25 +553,42 @@ func effectiveProviders(role profile.Role) []string {
 // provider-scope pre-filter reuses that same implicit identity.
 const implicitProviderID = "opencode"
 
+// canonicalProviderID accepts both executable provider IDs and the display
+// aliases commonly used in profile configuration.
+func canonicalProviderID(value string) string {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "opencode go":
+		return "opencode-go"
+	case "opencode zen":
+		return "opencode-zen"
+	case "openai":
+		return "openai"
+	case "kimi for coding":
+		return "kimi-for-coding"
+	default:
+		return strings.ToLower(strings.TrimSpace(value))
+	}
+}
+
 // matchesProviderScope reports whether m's provider identity is included in
 // scope. An empty/nil scope means "all configured providers" — never
-// filtered. Matching is case-insensitive against ProviderID (design D9),
-// and is never validated against live host state.
+// filtered. Matching is case-insensitive and accepts display aliases for the
+// canonical provider IDs; it is never validated against live host state.
 func matchesProviderScope(m EnrichedModel, scope []string) bool {
 	if len(scope) == 0 {
 		return true
 	}
-	id := m.ProviderID
+	id := canonicalProviderID(m.ProviderID)
 	if id != "" {
 		for _, s := range scope {
-			if strings.EqualFold(strings.TrimSpace(s), id) {
+			if canonicalProviderID(s) == id {
 				return true
 			}
 		}
 		return false
 	}
 	for _, s := range scope {
-		selected := strings.ToLower(strings.TrimSpace(s))
+		selected := canonicalProviderID(s)
 		switch selected {
 		case "opencode-go":
 			if m.Subscription == "go" || m.Subscription == "both" {
@@ -552,6 +603,13 @@ func matchesProviderScope(m EnrichedModel, scope []string) bool {
 		}
 	}
 	return false
+}
+
+func providerName(m EnrichedModel) string {
+	if m.ProviderName != "" {
+		return m.ProviderName
+	}
+	return deriveProvider(m.OCID)
 }
 
 // slugOf returns the bare model slug for a candidate, stripping the
@@ -834,7 +892,7 @@ func resolveQuotaDenominators(candidates []scoredModel, role profile.Role, plans
 	fw := profile.FrequencyWeight(role.Frequency)
 	for i := range candidates {
 		if plansTable != nil {
-			if rp5h, ok := plansTable.Requests(candidates[i].model.OCID, priceOf(candidates[i].model), plans.Window5H); ok {
+			if rp5h, ok := plansTable.Requests(slugOf(candidates[i].model), priceOf(candidates[i].model), plans.Window5H); ok {
 				candidates[i].reqPer5H = rp5h
 				headroom := rp5h / fw
 				if headroom > hSat {
