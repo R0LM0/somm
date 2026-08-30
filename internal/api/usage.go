@@ -327,24 +327,50 @@ const (
 	statsDisabledEnv = "SOMM_USAGE"
 )
 
-// statsQueryModels/statsQueryDays are the fixed --models/--days argument
-// values for `opencode stats` (threat matrix: argument composition — no
-// value is ever interpolated, including from env). statsQueryDays=30
-// matches design D-C's "30-day aggregates" rationale; statsQueryModels is a
-// generous cap comfortably above any host's discovered catalog size, so
-// every model this host has run in the window is included both for direct
-// lookup and for the provider-average fallback (measured-usage-shape spec,
-// Requirement: Cold-Start Fallback Chain).
+// statsQueryModels is the fixed --models argument value for `opencode
+// stats` (threat matrix: argument composition — no value is ever
+// interpolated, including from env). It is a generous cap comfortably above
+// any host's discovered catalog size, so every model this host has run in
+// the window is included both for direct lookup and for the
+// provider-average fallback (measured-usage-shape spec, Requirement:
+// Cold-Start Fallback Chain). Unlike the window (below), the model cap
+// bounds a cold-start provider average rather than expressing a preference
+// about the user's own history, so it stays a fixed constant (design D-H).
+const statsQueryModels = 200
+
+// statsDefaultDays/statsWindowDaysEnv implement design D-H: the measurement
+// window is user-configurable, defaulting to 30 days. No single window is
+// correct for every user, so somm reads it from the environment rather than
+// asserting one — hardcoding it would repeat the same class of error as the
+// curated shape table this change exists to remove.
 const (
-	statsQueryModels = 200
-	statsQueryDays   = 30
+	statsDefaultDays   = 30
+	statsWindowDaysEnv = "SOMM_USAGE_DAYS"
 )
 
-// buildStatsArgv returns the fixed argv for the `opencode stats` invocation
-// (threat matrix: argument composition — no value is ever interpolated into
-// it, including from a hostile environment).
+// statsWindowDays resolves the configured measurement window in days
+// (design D-H). An unset, zero, negative, or non-numeric value falls back
+// to statsDefaultDays without failing the run — the window governs a
+// host-local measurement preference, not something worth crashing over.
+func statsWindowDays() int {
+	raw := os.Getenv(statsWindowDaysEnv)
+	if raw == "" {
+		return statsDefaultDays
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return statsDefaultDays
+	}
+	return n
+}
+
+// buildStatsArgv returns the argv for the `opencode stats` invocation
+// (threat matrix: argument composition). The model count is a fixed
+// literal; only the day count is resolved from configuration, via
+// statsWindowDays — never interpolated raw from a hostile environment
+// value (statsWindowDays already validates and clamps it to an int).
 func buildStatsArgv() []string {
-	return []string{"stats", "--models", strconv.Itoa(statsQueryModels), "--days", strconv.Itoa(statsQueryDays)}
+	return []string{"stats", "--models", strconv.Itoa(statsQueryModels), "--days", strconv.Itoa(statsWindowDays())}
 }
 
 // runOpencodeStats is the real UsageReader runner: it resolves `opencode`

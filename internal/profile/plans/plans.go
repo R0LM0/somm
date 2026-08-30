@@ -44,13 +44,36 @@ type ModelPlan struct {
 	Multiplier     float64 `yaml:"multiplier"` // 0 => 1
 }
 
-// Table is an embedded OpenCode plan quota snapshot: which models are
-// known, their curated shape/tier/multiplier, and when that curation
-// snapshot was taken.
+// Table is an embedded OpenCode plan quota snapshot: the plan's
+// included-usage ceiling, cache-read fallback ratio, per-model promotional
+// multipliers, and when that curation snapshot was taken. Models is
+// derived-only (plan-quota-currency spec, MODIFIED Requirement: Embedded
+// Quota Table) — it is populated by WithMeasuredShapes, never by YAML, so
+// it carries no yaml tag.
 type Table struct {
-	Plan      string               `yaml:"plan"`
-	CuratedAt string               `yaml:"curated_at"`
-	Models    map[string]ModelPlan `yaml:"models"`
+	Plan      string `yaml:"plan"`
+	CuratedAt string `yaml:"curated_at"`
+
+	// TierUSD is the plan's included-usage budget ceiling in USD, shared by
+	// every model on this plan (design D-H's sibling decision, D2: the
+	// per-model tier_usd variance the old 21-row table carried was curated
+	// noise, not a real per-model ceiling — a subscription plan has one
+	// budget). CacheReadRatio is the price-fallback ratio used only when the
+	// live price source does not report a cache-read price directly
+	// (design D5), also now a single plan-level value.
+	TierUSD        float64 `yaml:"tier_usd"`
+	CacheReadRatio float64 `yaml:"cache_read_ratio"`
+
+	// Multipliers is the sole remaining per-model curated input: a
+	// promotional usage grant (e.g. "8x usage") is not observable from
+	// `opencode stats` and so cannot be measured (proposal.md's one
+	// residual). Keyed by ocID, default 1 when absent.
+	Multipliers map[string]float64 `yaml:"multipliers"`
+
+	// Models is derived-only: WithMeasuredShapes builds it from measured
+	// shapes plus this table's TierUSD/CacheReadRatio/Multipliers. The
+	// embedded YAML no longer carries a models: section.
+	Models map[string]ModelPlan `yaml:"-"`
 }
 
 // Price is live per-1M-token pricing, projected by the caller (internal/api)
@@ -103,6 +126,42 @@ func parseTable(data []byte) (*Table, error) {
 		return nil, fmt.Errorf("invalid curated_at %q (want %s): %w", t.CuratedAt, dateLayout, err)
 	}
 	return &t, nil
+}
+
+// WithMeasuredShapes returns a NEW Table whose Models map is built from
+// measured shapes, keyed by the same string the caller used in shapes
+// (design D-D's key-space fix: internal/api passes an executable ref —
+// providerID/slug — so openai/gpt-5.6 and opencode-go/gpt-5.6 never
+// collide, unlike the old bare-slug keying `mergeKey`, api.go:311-313,
+// already exists to prevent).
+//
+// It does not mutate the receiver, and it does not touch CostPerRequest
+// (plans.go:116-132) or Requests (plans.go:143-161): those functions stay
+// unaware their ModelPlan entries came from measurement rather than YAML
+// curation — same lookup, same formula, same ok semantics (hard
+// constraint; design D-D).
+func (t *Table) WithMeasuredShapes(shapes map[string]Shape) *Table {
+	models := make(map[string]ModelPlan, len(shapes))
+	for ref, shape := range shapes {
+		multiplier := t.Multipliers[ref]
+		if multiplier == 0 {
+			multiplier = 1
+		}
+		models[ref] = ModelPlan{
+			Shape:          shape,
+			CacheReadRatio: t.CacheReadRatio,
+			TierUSD:        t.TierUSD,
+			Multiplier:     multiplier,
+		}
+	}
+	return &Table{
+		Plan:           t.Plan,
+		CuratedAt:      t.CuratedAt,
+		TierUSD:        t.TierUSD,
+		CacheReadRatio: t.CacheReadRatio,
+		Multipliers:    t.Multipliers,
+		Models:         models,
+	}
 }
 
 // CostPerRequest derives the cost of a single request for ocID under the

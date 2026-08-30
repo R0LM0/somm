@@ -1,115 +1,42 @@
 # opencode-zen-go: embedded OpenCode Zen "Go" plan quota curation table.
 #
-# Maps OpenCode model id (ocId) -> curated {shape, cache_read_ratio, tier_usd,
-# multiplier}. The final requests-per-window number is NOT stored here; it is
-# derived at request time from these curated inputs plus the model's live
-# price (plan-quota-currency spec, Requirement: Embedded Quota Table).
+# The table now carries only the inputs a subscription plan actually
+# determines, never a per-model token shape (plan-quota-currency spec,
+# MODIFIED Requirement: Embedded Quota Table). tier_usd is the plan's
+# included-usage budget ceiling in USD, shared by every model on this plan.
+# cache_read_ratio is the price-fallback ratio (cache-read price / input
+# price) used only when the live price source does not report a cache-read
+# price directly (design D5). multipliers is the one residual per-model
+# curated input: a promotional usage grant (e.g. "8x usage") is not
+# observable from `opencode stats` and so cannot be measured (proposal.md's
+# one residual) — keyed by ocID, default 1 when a model is absent from the
+# map.
 #
-# A model absent from this table, OR present but with no resolvable live
-# price, falls back to the price/P_min bridge (plan-quota-currency spec,
-# Requirement: Fallback for Untabulated Models) instead of failing or being
-# excluded.
+# Per-model token shape no longer lives here: it comes from
+# measured-usage-shape (measured, provider-averaged estimate, or absent) as
+# an external input to Table.WithMeasuredShapes, never from this file
+# (design D-D). The final requests-per-window number is likewise not stored
+# here; it is derived at request time from these curated inputs plus the
+# model's live price and its measured shape.
 #
-# Shape = observed per-request token pattern (input/cached/output), rounded
-# as published by OpenCode. cache_read_ratio = cache-read price ÷ input
-# price, used only when the live price source does not report a cache-read
-# price directly (design D5). multiplier is omitted (defaults to 1) except
-# where OpenCode documents an explicit multiplier (Hy3: 8x).
-#
-# Prices are always the cheaper variant: off-peak hours and the lower
-# context/usage tier, never the peak or higher-tier price (design D4).
-#
-# MiniMax M2.5 (priced but no published shape) and Ox Alpha Free (no shape,
-# no price) are deliberately absent from this table (design D3) — they use
-# the untabulated price/P_min fallback bridge instead of a fabricated shape.
+# Collapsing to a single plan-level tier_usd/cache_read_ratio is a known,
+# accepted gap (design.md, "the irreducible hardcoding, accepted gap 1"):
+# the previous 21-row table carried per-model tier_usd values of $15, $30,
+# and $60 and per-model cache_read_ratio values ranging roughly 0.02-0.257.
+# A subscription plan has one included-usage budget, not one per model —
+# design D2 treats that per-model variance as curated noise from the
+# original hand-maintained table, not a real distinction worth preserving,
+# and explicitly accepts the loss in exchange for retiring hand-curation
+# entirely. The multiplier map is the sole exception because it is
+# genuinely irreducible: a promotional grant is plan-and-model-specific and
+# not observable by measurement.
 #
 # Source: openspec/changes/live-quota-derivation/reference-data.md
-# (OpenCode live documentation snapshot, captured 2026-08-21).
+# (OpenCode live documentation snapshot, captured 2026-08-21); design.md's
+# Interfaces/Contracts section (first-class-subscriptions change).
 plan: opencode-zen-go
 curated_at: "2026-08-21"
-models:
-  grok-4.5:
-    shape: {input: 1100, cached: 71500, output: 220}
-    cache_read_ratio: 0.15
-    tier_usd: 15
-  gpt-5.6-luna:
-    shape: {input: 1000, cached: 50000, output: 220}
-    cache_read_ratio: 0.10
-    tier_usd: 15
-  glm-5.3:
-    shape: {input: 700, cached: 52000, output: 150}
-    cache_read_ratio: 0.185714
-    tier_usd: 15
-  glm-5.2:
-    shape: {input: 700, cached: 52000, output: 150}
-    cache_read_ratio: 0.185714
-    tier_usd: 60
-  glm-5.1:
-    shape: {input: 700, cached: 52000, output: 150}
-    cache_read_ratio: 0.185714
-    tier_usd: 60
-  kimi-k3:
-    shape: {input: 1050, cached: 76500, output: 300}
-    cache_read_ratio: 0.10
-    tier_usd: 15
-  kimi-k2.7-code:
-    shape: {input: 870, cached: 55000, output: 200}
-    cache_read_ratio: 0.2
-    tier_usd: 60
-  kimi-k2.6:
-    shape: {input: 870, cached: 55000, output: 200}
-    cache_read_ratio: 0.168421
-    tier_usd: 60
-  mimo-v2.5:
-    shape: {input: 830, cached: 71500, output: 295}
-    cache_read_ratio: 0.02
-    tier_usd: 60
-  mimo-v2.5-pro:
-    shape: {input: 790, cached: 86000, output: 305}
-    cache_read_ratio: 0.008333
-    tier_usd: 15
-  minimax-m3:
-    shape: {input: 510, cached: 56000, output: 190}
-    cache_read_ratio: 0.2
-    tier_usd: 60
-  minimax-m2.7:
-    shape: {input: 300, cached: 55000, output: 125}
-    cache_read_ratio: 0.2
-    tier_usd: 60
-  muse-spark-1.2-contributor:
-    shape: {input: 620, cached: 71400, output: 300}
-    cache_read_ratio: 0.02
-    tier_usd: 60
-  qwen3.8-max:
-    shape: {input: 420, cached: 66000, output: 200}
-    cache_read_ratio: 0.125
-    tier_usd: 15
-  qwen3.7-max:
-    shape: {input: 420, cached: 66000, output: 200}
-    cache_read_ratio: 0.2
-    tier_usd: 60
-  qwen3.7-plus:
-    shape: {input: 500, cached: 57000, output: 190}
-    cache_read_ratio: 0.1
-    tier_usd: 60
-  qwen3.6-plus:
-    shape: {input: 500, cached: 57000, output: 190}
-    cache_read_ratio: 0.1
-    tier_usd: 60
-  deepseek-v4-pro:
-    shape: {input: 750, cached: 82000, output: 290}
-    cache_read_ratio: 0.033333
-    tier_usd: 15
-  deepseek-v4-flash:
-    shape: {input: 410, cached: 71300, output: 310}
-    cache_read_ratio: 0.031818
-    tier_usd: 30
-  deepseek-v4-flash-vision-exp:
-    shape: {input: 410, cached: 71300, output: 310}
-    cache_read_ratio: 0.031818
-    tier_usd: 15
-  hy3:
-    shape: {input: 830, cached: 71500, output: 295}
-    cache_read_ratio: 0.25
-    tier_usd: 60
-    multiplier: 8
+tier_usd: 60
+cache_read_ratio: 0.1
+multipliers:
+  hy3: 8

@@ -11,6 +11,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
 	"reflect"
 	"strings"
 	"sync"
@@ -30,6 +31,39 @@ func TestExecUsageReader_ArgvBuilder(t *testing.T) {
 	want := []string{"stats", "--models", "200", "--days", "30"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("buildStatsArgv() = %v, want %v", got, want)
+	}
+}
+
+// TestStatsWindowDays covers design D-H: the measurement window is
+// user-configurable via SOMM_USAGE_DAYS and defaults to 30. Invalid values
+// (zero, negative, non-numeric) must fall back to the default without
+// failing the run — the window governs a host-local measurement, not a
+// value the CLI invocation may ever fail loud over (tasks.md 2a.0a).
+func TestStatsWindowDays(t *testing.T) {
+	tests := []struct {
+		name string
+		env  string
+		set  bool
+		want int
+	}{
+		{name: "unset env yields the default", set: false, want: statsDefaultDays},
+		{name: "valid positive integer overrides the default", env: "7", set: true, want: 7},
+		{name: "zero falls back to the default", env: "0", set: true, want: statsDefaultDays},
+		{name: "negative falls back to the default", env: "-5", set: true, want: statsDefaultDays},
+		{name: "non-numeric falls back to the default", env: "banana", set: true, want: statsDefaultDays},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.set {
+				t.Setenv(statsWindowDaysEnv, tt.env)
+			} else {
+				t.Setenv(statsWindowDaysEnv, "")
+				os.Unsetenv(statsWindowDaysEnv)
+			}
+			if got := statsWindowDays(); got != tt.want {
+				t.Errorf("statsWindowDays() = %d, want %d", got, tt.want)
+			}
+		})
 	}
 }
 
