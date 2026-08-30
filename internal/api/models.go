@@ -186,6 +186,11 @@ type Client struct {
 	// reading OpenCode's own ~/.cache/opencode/models.json cache (production
 	// behavior); tests inject a fake or a no-op, mirroring Discoverer above.
 	ReferencePricer ReferencePricer
+	// UsageReader reports per-model measured consumption from the local
+	// `opencode stats` CLI (measured-usage-shape spec; design D-A..D-C).
+	// nil means the default execUsageReader (production behavior); tests
+	// inject a fake or a no-op, mirroring Discoverer above.
+	UsageReader UsageReader
 
 	httpCacheMu sync.Mutex
 	httpCache   *httpModelCache

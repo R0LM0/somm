@@ -78,23 +78,65 @@ Two contract details settled during implementation and worth carrying into PR 1b
 
 ## Phase 1b: Usage Reader — Subprocess Seam (PR 1b)
 
-- [ ] 1b.1 `internal/api/usage.go`: add `UsageReader interface{ Read(ctx) ([]ModelUsage, error) }` and constants `statsTimeout=60s`, `statsSuccessTTL=6h`, `statsFailureTTL=60s`, `statsMaxStdout=1MiB`, `statsDisabledEnv="SOMM_USAGE"` (design D-C).
-- [ ] 1b.2 [RED] `TestExecUsageReader_ArgvBuilder` — `buildStatsArgv()` returns fixed `["stats","--models","N","--days","N"]` tokens under a hostile env (threat matrix: argument composition).
-- [ ] 1b.3 [GREEN] implement `buildStatsArgv() []string` — fixed literals, no interpolation.
-- [ ] 1b.4 [RED] `TestRunOpencodeStats_RejectsNonLookPath` — the runner resolves `opencode` only via `exec.LookPath`, never a shell or user-supplied path (threat matrix: binary resolution / PATH hijack).
-- [ ] 1b.5 [GREEN] implement `runOpencodeStats(ctx) ([]byte, error)` mirroring `runOpencodeDiscover` (`discover.go:343-375`).
-- [ ] 1b.6 [RED] `TestExecUsageReader_OversizeStdout` — stdout over `statsMaxStdout` returns a non-fatal malformed error, never buffered in full (threat matrix: unbounded stdout).
-- [ ] 1b.7 [RED] `TestExecUsageReader_TimeoutBounded` — an injected runner blocking past `statsTimeout` returns a bounded error (threat matrix: hang/no exit).
-- [ ] 1b.8 [RED] `TestExecUsageReader_StderrTruncated` — long stderr is truncated before it is logged/returned (threat matrix: stderr propagation), reusing `truncateStderr` (`discover.go:330-336`).
-- [ ] 1b.9 [RED] `TestExecUsageReader_ConcurrentSingleFlight` — N concurrent `Read` calls spawn exactly 1 subprocess (threat matrix: concurrent tool calls; measured-usage-shape spec, Requirement: Caching and Staleness, Scenario "Concurrent callers share one invocation").
-- [ ] 1b.10 [RED] `TestExecUsageReader_TTL` — success cached `statsSuccessTTL`, failure cached `statsFailureTTL`, refresh after expiry (spec Requirement: Caching and Staleness).
-- [ ] 1b.11 [RED] `TestExecUsageReader_StaleOnRefreshFailure` — a failed refresh after a prior success keeps serving the last-known-good result, flagged stale (spec Scenario "A failed refresh serves the last-known-good result, marked stale").
-- [ ] 1b.12 [RED] `TestExecUsageReader_DisabledEnv` — `SOMM_USAGE=off` short-circuits without invoking the subprocess.
-- [ ] 1b.13 [GREEN] implement `execUsageReader{runner, timeout, mu, cachedAt, cached, cachedErr, stale, inFlight}` + `Read(ctx)` mirroring `execDiscoverer` (`discover.go:213-283`) — satisfies 1b.6-1b.12.
-- [ ] 1b.14 [RED] `TestUsageReader_AbsentBinaryWarnsNotFails` — `opencode` absent on PATH yields one warning and every candidate falls to the cold-start chain, never a fatal error (spec Requirement: Non-Fatal Failure Posture).
-- [ ] 1b.15 [GREEN] wire the warn-once-and-continue posture into `execUsageReader.invoke`, mirroring `execDiscoverer.invoke` (`discover.go:288-313`).
-- [ ] 1b.16 `internal/api/usage.go`: add `noopUsageReader{}` resolved under `testing.Testing()` (mirrors `noopDiscoverer`, `discover.go:396-414`) + `Client.usageReader()` resolver — mandatory hermeticity (design Testing Strategy).
-- [ ] 1b.17 `go test ./internal/api/... -run 'TestExecUsageReader|TestUsageReader' -v` green; `go test ./internal/api/... -short` confirms no real CLI invocation.
+- [x] 1b.1 `internal/api/usage.go`: add `UsageReader interface{ Read(ctx) ([]ModelUsage, error) }` and constants `statsTimeout=60s`, `statsSuccessTTL=6h`, `statsFailureTTL=60s`, `statsMaxStdout=1MiB`, `statsDisabledEnv="SOMM_USAGE"` (design D-C).
+- [x] 1b.2 [RED] `TestExecUsageReader_ArgvBuilder` — `buildStatsArgv()` returns fixed `["stats","--models","N","--days","N"]` tokens under a hostile env (threat matrix: argument composition).
+- [x] 1b.3 [GREEN] implement `buildStatsArgv() []string` — fixed literals, no interpolation.
+- [x] 1b.4 [RED] `TestRunOpencodeStats_RejectsNonLookPath` — the runner resolves `opencode` only via `exec.LookPath`, never a shell or user-supplied path (threat matrix: binary resolution / PATH hijack).
+- [x] 1b.5 [GREEN] implement `runOpencodeStats(ctx) ([]byte, error)` mirroring `runOpencodeDiscover` (`discover.go:343-375`).
+- [x] 1b.6 [RED] `TestExecUsageReader_OversizeStdout` — stdout over `statsMaxStdout` returns a non-fatal malformed error, never buffered in full (threat matrix: unbounded stdout).
+- [x] 1b.7 [RED] `TestExecUsageReader_TimeoutBounded` — an injected runner blocking past `statsTimeout` returns a bounded error (threat matrix: hang/no exit).
+- [x] 1b.8 [RED] `TestExecUsageReader_StderrTruncated` — long stderr is truncated before it is logged/returned (threat matrix: stderr propagation), reusing `truncateStderr` (`discover.go:330-336`).
+- [x] 1b.9 [RED] `TestExecUsageReader_ConcurrentSingleFlight` — N concurrent `Read` calls spawn exactly 1 subprocess (threat matrix: concurrent tool calls; measured-usage-shape spec, Requirement: Caching and Staleness, Scenario "Concurrent callers share one invocation").
+- [x] 1b.10 [RED] `TestExecUsageReader_TTL` — success cached `statsSuccessTTL`, failure cached `statsFailureTTL`, refresh after expiry (spec Requirement: Caching and Staleness).
+- [x] 1b.11 [RED] `TestExecUsageReader_StaleOnRefreshFailure` — a failed refresh after a prior success keeps serving the last-known-good result, flagged stale (spec Scenario "A failed refresh serves the last-known-good result, marked stale").
+- [x] 1b.12 [RED] `TestExecUsageReader_DisabledEnv` — `SOMM_USAGE=off` short-circuits without invoking the subprocess.
+- [x] 1b.13 [GREEN] implement `execUsageReader{runner, timeout, mu, cachedAt, cached, cachedErr, stale, inFlight}` + `Read(ctx)` mirroring `execDiscoverer` (`discover.go:213-283`) — satisfies 1b.6-1b.12.
+- [x] 1b.14 [RED] `TestUsageReader_AbsentBinaryWarnsNotFails` — `opencode` absent on PATH yields one warning and every candidate falls to the cold-start chain, never a fatal error (spec Requirement: Non-Fatal Failure Posture).
+- [x] 1b.15 [GREEN] wire the warn-once-and-continue posture into `execUsageReader.invoke`, mirroring `execDiscoverer.invoke` (`discover.go:288-313`).
+- [x] 1b.16 `internal/api/usage.go`: add `noopUsageReader{}` resolved under `testing.Testing()` (mirrors `noopDiscoverer`, `discover.go:396-414`) + `Client.usageReader()` resolver — mandatory hermeticity (design Testing Strategy).
+- [x] 1b.17 `go test ./internal/api/... -run 'TestExecUsageReader|TestUsageReader' -v` green; `go test ./internal/api/... -short` confirms no real CLI invocation.
+
+### Phase 1b — deviations from the task text, and why
+
+**1b.15 folded into 1b.13's GREEN, not a separate change.** `execUsageReader.invoke`
+(1b.13) was written as a direct mirror of `execDiscoverer.invoke`
+(`discover.go:285-313`), which already collapses every failure — binary absent,
+non-zero exit, oversize stdout, malformed parse — to one `slog.Warn` call per
+`invoke` and a non-fatal `(nil, error)` return. There is no separate "wiring" step
+distinct from writing `invoke` itself: 1b.14's RED test was written and observed to
+fail only because `execUsageReader` did not exist yet (compile error), and passed
+immediately once 1b.13 landed, with no additional code change for 1b.15. This is
+recorded rather than silently merged, per the instruction to flag task-list
+deviations explicitly.
+
+**`buildStatsArgv`'s two `N` values are an implementation decision, not specified
+anywhere.** Neither `design.md` nor `specs/measured-usage-shape/spec.md` gives a
+concrete value for `opencode stats --models N --days N` — every reference in the
+proposal/design/spec/tasks documents uses the literal placeholder `N`. Chose
+`--days 30` because design D-C's own caching rationale is stated in terms of
+"30-day aggregates move by <0.2% per request"; chose `--models 200` as a generous
+cap comfortably above any host's discovered catalog size, so the cold-start
+provider-average fallback (measured-usage-shape spec, Requirement: Cold-Start
+Fallback Chain) has every model this host has run in the window available to
+average over. Both are named constants (`statsQueryDays`, `statsQueryModels`) so a
+future PR can retune them without touching the argv-builder shape or its test.
+
+**Threat-matrix stderr bound reuses `discoverMaxStderr`, not a new `statsMaxStderr`
+constant.** The design table names only `statsMaxStdout` as usage-reader-specific;
+`truncateStderr`'s bound (`discoverMaxStderr`, `discover.go:183`) is a
+subprocess-boundary policy, not a per-CLI-command one, so it is reused directly
+rather than duplicated under a new name.
+
+**One work unit landed as two files instead of editing `usage.go`/`usage_test.go`
+directly.** The subprocess seam (`usage_reader_test.go`) was added as a new file
+alongside PR 1a's parsing file (`usage.go`/`usage_test.go`), not merged into the
+existing test file, so the PR 1b diff stays a clean addition reviewable
+independently of PR 1a's already-verified content — consistent with the rollback
+boundary in the Suggested Work Units table ("Revert `execUsageReader`/
+`runOpencodeStats`/`noopUsageReader` additions to `usage.go`; PR 1a's parser stays
+intact and unconsumed"). Production code (`buildStatsArgv`, `runOpencodeStats`,
+`execUsageReader`, `noopUsageReader`, `Client.usageReader()`) was appended to the
+existing `usage.go`, per the task text's explicit file reference.
 
 ## Phase 2a: Measured Shape → Plans Derivation (PR 2a)
 

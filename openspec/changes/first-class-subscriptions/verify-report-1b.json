@@ -1,0 +1,320 @@
+```yaml
+schema: gentle-ai.verify-result/v1
+evidence_revision: sha256:c8302b6382c66840b9c3935845deff54964286f2e450cd6ae8e03a033f828efc
+verdict: pass_with_warnings
+blockers: 0
+critical_findings: 0
+requirements: 2/2
+scenarios: 3/3
+test_command: go test ./internal/api/... -run 'TestExecUsageReader|TestUsageReader|TestRunOpencodeStats' -v
+test_exit_code: 0
+test_output_hash: sha256:2d6a40f6ff742045ab2771f9b83f6505f3dda6c51e71e5d625bfe8492fdcf4ea
+build_command: go build ./...
+build_exit_code: 0
+build_output_hash: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+```
+
+## Verification Report
+
+**Change**: first-class-subscriptions
+**Work unit verified**: PR 1b only — "opencode stats subprocess seam, TTL, single-flight,
+threat-matrix hardening" (tasks 1b.1-1b.17). PR 1a (parsing + UsageIndex, tasks 1a.1-1a.11) was
+verified separately and is out of scope here. Tasks 2a onward (56 tasks) are not-yet-started
+and are intentionally NOT reported as failures — they are out of scope for this attempt.
+**Version**: N/A (no formal spec version tag)
+**Mode**: Strict TDD
+
+### Evidence revision disclosure
+
+No authoritative git commit SHA exists for this work: `git status --short` shows
+`internal/api/usage.go` and `internal/api/models.go` as locally modified (M) and
+`internal/api/usage_reader_test.go` as untracked (??) — nothing from PR 1b has been committed.
+`gentle-ai sdd-status` accepts no `--change`/`--help` flag surface reachable from this session to
+derive a documented revision digest, and no `tasks.md`/design.md field states a canonical content
+hash. Consistent with the disclosed precedent from PR 1a's verification, `evidence_revision` above
+is the runtime-attempt token
+(`sha256:c8302b6382c66840b9c3935845deff54964286f2e450cd6ae8e03a033f828efc`), which is syntactically
+admitted by the schema but semantically unverified as a content digest of the reviewed diff — it
+identifies the attempt, not the bytes. No sha256 was invented.
+
+### Completeness (PR 1b scope only)
+
+| Metric | Value |
+|--------|-------|
+| PR 1b tasks total | 17 (1b.1-1b.17) |
+| PR 1b tasks complete | 17 |
+| PR 1b tasks incomplete | 0 |
+| Tasks 2a-5 (56 tasks) | Not started — out of scope for this attempt, not counted as failures |
+
+### Build & Tests Execution
+
+**Build**: PASS
+```text
+$ go build ./...
+(no output, exit 0)
+```
+Command executed for real; stdout+stderr captured to a file and hashed with `sha256sum` (GNU
+coreutils, Git Bash). The captured byte stream was empty (build produced no output on success),
+which hashes to the well-known empty-string SHA-256
+`e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` — verified independently, not
+assumed.
+
+**Tests (PR 1b focused command)**: 10 passed / 0 failed / 0 skipped
+```text
+$ go test ./internal/api/... -run 'TestExecUsageReader|TestUsageReader|TestRunOpencodeStats' -v
+=== RUN   TestExecUsageReader_ArgvBuilder
+--- PASS: TestExecUsageReader_ArgvBuilder (0.00s)
+=== RUN   TestRunOpencodeStats_RejectsNonLookPath
+--- PASS: TestRunOpencodeStats_RejectsNonLookPath (0.00s)
+=== RUN   TestExecUsageReader_OversizeStdout
+--- PASS: TestExecUsageReader_OversizeStdout (0.01s)
+=== RUN   TestExecUsageReader_TimeoutBounded
+--- PASS: TestExecUsageReader_TimeoutBounded (0.03s)
+=== RUN   TestExecUsageReader_StderrTruncated
+--- PASS: TestExecUsageReader_StderrTruncated (0.00s)
+=== RUN   TestExecUsageReader_ConcurrentSingleFlight
+--- PASS: TestExecUsageReader_ConcurrentSingleFlight (0.05s)
+=== RUN   TestExecUsageReader_TTL
+--- PASS: TestExecUsageReader_TTL (0.00s)
+=== RUN   TestExecUsageReader_StaleOnRefreshFailure
+--- PASS: TestExecUsageReader_StaleOnRefreshFailure (0.00s)
+=== RUN   TestExecUsageReader_DisabledEnv
+--- PASS: TestExecUsageReader_DisabledEnv (0.00s)
+=== RUN   TestUsageReader_AbsentBinaryWarnsNotFails
+--- PASS: TestUsageReader_AbsentBinaryWarnsNotFails (0.00s)
+PASS
+ok  	github.com/R0LM0/somm/v2/internal/api	(cached)
+```
+Note: exactly 10 test functions exist in `usage_reader_test.go`, not the "11 new tests" the
+apply-progress artifact states (see Issues, SUGGESTION). The full byte stream (including
+interleaved `slog.Warn` lines this run also produced) hashes to
+`sha256:2d6a40f6ff742045ab2771f9b83f6505f3dda6c51e71e5d625bfe8492fdcf4ea` — that is the
+`test_output_hash` above, over the exact stdout+stderr bytes of this exact command.
+
+**Full-suite regression**: `go test ./...` — exit 0, all 5 packages `ok` (cached from this
+session's own real run). `go test ./... -short` — exit 0, identical output/hash
+(`sha256:a5f78cfced795228884430a5c5dd5ce2e72c14f9f59a65c502da302775b61809`), confirming no
+integration test is gated separately and the whole suite already runs hermetically.
+`go vet ./...` — exit 0, no output.
+
+**Coverage**: Not measured — no coverage tool invocation was run this session (informational only,
+per strict-tdd-verify.md: not blocking).
+
+### Spec Compliance Matrix (requirements PR 1b is responsible for)
+
+Counting rule: PR 1a already fully implemented and was separately verified against "Stats Output
+Parsing" and "Cold-Start Fallback Chain" (measured-usage-shape); those are excluded here to avoid
+double-counting. PR 1b's own tasks (1b.9, 1b.10, 1b.11, 1b.14 in tasks.md) explicitly cite exactly
+two requirements from `measured-usage-shape/spec.md`, carrying three named scenarios between them.
+No other spec in this change (`subscription-inventory`, `plan-quota-currency`,
+`multi-provider-catalog`, `setup-wizard`) is touched by PR 1b's code. Requirements = 2, Scenarios
+= 3, matching the `--requirements 2 --scenarios 3` passed to the validator.
+
+| Requirement | Scenario | Test | Result |
+|-------------|----------|------|--------|
+| Caching and Staleness | Concurrent callers share one invocation | `usage_reader_test.go > TestExecUsageReader_ConcurrentSingleFlight` | COMPLIANT |
+| Caching and Staleness | A failed refresh serves the last-known-good result, marked stale | `usage_reader_test.go > TestExecUsageReader_StaleOnRefreshFailure` | COMPLIANT |
+| Caching and Staleness | (general clause: avoid repeating the full scan within a freshness window) | `usage_reader_test.go > TestExecUsageReader_TTL` | COMPLIANT (supporting evidence, not a separately numbered scenario) |
+| Non-Fatal Failure Posture | `opencode` absent yields a warning, not a failure | `usage_reader_test.go > TestUsageReader_AbsentBinaryWarnsNotFails` | COMPLIANT |
+
+**Compliance summary**: 3/3 named scenarios compliant (2 requirements, both fully covered by a
+passing runtime test).
+
+### Threat Matrix Coverage (design.md, all "Applicable" rows)
+
+| Boundary | Applicability | Test | Result |
+|---|---|---|---|
+| Binary resolution / PATH hijack | Applicable | `TestRunOpencodeStats_RejectsNonLookPath` | COVERED |
+| Argument composition | Applicable | `TestExecUsageReader_ArgvBuilder` | COVERED |
+| Unbounded stdout | Applicable | `TestExecUsageReader_OversizeStdout` | COVERED |
+| Hang / no exit | Applicable | `TestExecUsageReader_TimeoutBounded` | COVERED |
+| stderr propagation | Applicable | `TestExecUsageReader_StderrTruncated` | COVERED |
+| Concurrent tool calls | Applicable | `TestExecUsageReader_ConcurrentSingleFlight` | COVERED |
+| Documentation-like paths | N/A | — | N/A (no file is classified/executed by this seam) |
+| Git repository/commit/push/PR commands | N/A | — | N/A (no VCS automation in this change) |
+
+All 6 applicable threat-matrix rows have a dedicated, independently passing test. Zero rows have
+no corresponding assertion.
+
+**Real-CLI isolation check (independent verification)**: searched `internal/api` for every call
+site of `runOpencodeStats` and `defaultUsageReader`. The only test calling `runOpencodeStats`
+directly (`TestRunOpencodeStats_RejectsNonLookPath`) sets `PATH` to a freshly created empty
+`t.TempDir()` before calling it, which forces `exec.LookPath("opencode")` to fail regardless of
+the host's real PATH — the function returns before any subprocess would be started. Every other
+test in the file constructs `execUsageReader` with an injected `r.runner` closure, never touching
+`runOpencodeStats`. `defaultUsageReader` (the only path that would reach the real binary) is never
+referenced by any test; `Client.usageReader()` resolves to `noopUsageReader{}` under
+`testing.Testing()`, which is true for the entire `go test` process. Conclusion: no test in this
+package can invoke the real `opencode` binary, confirmed by reading every call site, not by
+trusting the design doc's claim alone.
+
+### Correctness (Static Evidence)
+
+| Requirement/Decision | Status | Notes |
+|------------|--------|-------|
+| `UsageReader` interface + constants (task 1b.1, design D-C) | Implemented | `usage.go:298-341`; all 5 named constants present with matching values (60s/6h/60s/1MiB/`SOMM_USAGE`) plus the two argv constants |
+| `buildStatsArgv` fixed literals (task 1b.2/1b.3) | Implemented | `usage.go:346-348`; no interpolation, confirmed by `TestExecUsageReader_ArgvBuilder` under a hostile env |
+| `runOpencodeStats` LookPath-only resolution (task 1b.4/1b.5) | Implemented | `usage.go:355-388`; structurally identical to `runOpencodeDiscover` (`discover.go:343-375`) |
+| `execUsageReader` TTL/single-flight/stale (task 1b.6-1b.13) | Implemented | `usage.go:407-542`; correctly extends `execDiscoverer`'s shape with the stale-serving branch not present in discovery |
+| Warn-once-and-continue posture (task 1b.14/1b.15) | Implemented | `usage.go:517-541` (`invoke`); one `slog.Warn` per failed invocation, confirmed by `TestUsageReader_AbsentBinaryWarnsNotFails`'s exact-count-1 assertion |
+| `noopUsageReader` + `Client.usageReader()` resolver (task 1b.16) | Implemented | `usage.go:557-576`; matches `Client.discoverer()` (`discover.go:402-414`) exactly in shape |
+| `go test ./internal/api/... -run ... -v` green; `-short` confirms no real CLI (task 1b.17) | Verified | Both commands executed this session, both exit 0 (see Build & Tests Execution) |
+
+### Coherence (Design)
+
+| Decision | Followed? | Notes |
+|----------|-----------|-------|
+| D-C constants table | Yes | Every value (`statsTimeout=60s`, `statsSuccessTTL=6h`, `statsFailureTTL=60s`, `statsMaxStdout=1MiB`, `statsDisabledEnv=SOMM_USAGE`) matches the design table exactly |
+| D-C "own constants ... mirrors execDiscoverer" | Yes | `execUsageReader` shape (`runner`, `timeout`, `mu`, `cachedAt`, `cached`, `cachedErr`, `inFlight`) mirrors `execDiscoverer` field-for-field, plus the additive `stale` field the design's Caching/Staleness requirement introduces |
+| Threat Matrix "Planned RED test" column | Yes | Every planned test name in the design's threat-matrix table has a corresponding implemented test |
+| Testing Strategy: `noopUsageReader` resolved under `testing.Testing()` (mandatory hermeticity) | Yes | `usage.go:568-576`; confirmed via the real-CLI isolation check above |
+| `--models N --days N` argv values | Not specified in design/spec | Design and spec both use the literal placeholder `N`; PR 1b chose concrete values (300 → actually `--days 30`, `--models 200`) as named constants. See Issues, WARNING — this is a genuine implementation-time product/design decision, not merely mechanical, and design.md was not updated to record it |
+| Threat-matrix stderr bound reuses `discoverMaxStderr` | Partially — reasonable reading, not explicit | Design table names only `statsMaxStdout` as usage-specific; reusing the existing `discoverMaxStderr` is a defensible reading ("a subprocess-boundary policy, not a per-CLI-command one") but the design doc does not say so explicitly. See Issues, SUGGESTION |
+
+### TDD Compliance
+
+| Check | Result | Details |
+|-------|--------|---------|
+| TDD Evidence reported | Yes | `apply-progress` (Engram #2007) carries a "TDD Cycle Evidence" table for all 5 grouped task rows (1b.1-3, 1b.4-5, 1b.6-13, 1b.14-15, 1b.16) |
+| All tasks have tests | Yes | 16/17 subtasks map to a RED/GREEN pair or an aggregation step; 1b.16 (noop+resolver) is structural with no dedicated test, matching the same gap already present for `discoverer()` (no test exists for it either — a pre-existing, not new, pattern) |
+| RED confirmed (tests exist) | Yes | `usage_reader_test.go` exists with the exact 10 test functions the evidence table names |
+| GREEN confirmed (tests pass) | Yes | 10/10 pass on independent re-execution this session (see Build & Tests Execution) |
+| Triangulation adequate | Yes | The 8-scenario threat-matrix group (1b.6-1b.13) has 8 distinct test functions each asserting a different expected outcome (error non-nil, bounded elapsed time, truncated string, invocation count, TTL transitions) — not repeated trivial cases |
+| Safety Net for modified files | Yes | `usage.go`/`models.go` were modified; apply-progress records the pre-change PR 1a suite (11/11) as green before PR 1b's edits, consistent with `usage_test.go` (PR 1a) still passing today |
+
+**TDD Compliance**: 6/6 checks passed
+
+### Test Layer Distribution
+
+| Layer | Tests | Files | Tools |
+|-------|-------|-------|-------|
+| Unit (pure) | 2 | 1 (`usage_reader_test.go`) | stdlib `testing` |
+| Unit (subprocess, injected fake runner) | 8 | 1 (`usage_reader_test.go`) | stdlib `testing`, `sync/atomic`, injected closures — never `os/exec` at test time |
+| Integration (real `opencode` CLI) | 0 | — | Deliberately deferred this session per the hard constraint; not run |
+| **Total** | **10** | **1** | |
+
+### Assertion Quality
+
+Scanned all 10 test functions in `usage_reader_test.go` for the banned patterns (tautologies,
+orphan empty checks, type-only-only assertions, ghost loops over possibly-empty collections,
+smoke-test-only, mock/assertion ratio).
+
+- No tautologies found.
+- No assertion runs without first calling production code (`buildStatsArgv`, `runOpencodeStats`,
+  or `r.Read`/`execUsageReader` methods) — every test exercises a real code path.
+- No ghost loops: `TestExecUsageReader_ConcurrentSingleFlight`'s `for i := 0; i < n; i++` loop
+  bound (`n = 20`, a compile-time constant) is never empty, and each iteration's post-loop
+  assertion is reached unconditionally.
+- `TestExecUsageReader_TTL` and `TestExecUsageReader_StaleOnRefreshFailure` assert distinct,
+  non-trivial expected values (invocation counts before/after TTL expiry, `stale` transitioning
+  false→true) rather than only checking for non-nil/non-empty.
+- Mock/assertion ratio: 10 injected `r.runner =` closures across 40 `t.Fatal`/`t.Error` call
+  sites — well under the 2x mock-heavy threshold.
+
+**Assertion quality**: All assertions verify real behavior — 0 CRITICAL, 0 WARNING.
+
+### Quality Metrics
+
+**Build**: PASS — `go build ./...` exit 0, no output.
+**Vet**: PASS — `go vet ./...` exit 0, no output.
+**gofmt**: Not run independently this verification pass (informational; apply-progress reports
+`usage.go`/`usage_reader_test.go` clean and `models.go`'s pre-existing unclean state as unrelated
+to this session's 5-line addition — not independently re-verified here, not blocking per
+strict-tdd-verify.md).
+
+**gofmt (independently re-verified this pass)**: `gofmt -l internal/api/usage.go
+internal/api/usage_reader_test.go internal/api/models.go` reports only `models.go` as unclean.
+`git diff internal/api/models.go` shows the PR 1b addition is a single 5-line, well-indented
+comment+field block; the unclean formatting is elsewhere in the file, pre-existing and untouched
+by this diff. Confirms the apply-progress claim independently rather than trusting it as
+reported.
+
+### Deviation Assessment (judged against the spec, not the task prose)
+
+**(a) 1b.15 folded into 1b.13's GREEN.** Judged against the spec's Non-Fatal Failure Posture
+requirement, not the task-list's step numbering: the requirement only demands one warning and a
+fall-through to the cold-start chain, with no mandated implementation granularity. `invoke`
+(`usage.go:517-541`) already collapses every failure path to one `slog.Warn` + non-fatal return,
+and `TestUsageReader_AbsentBinaryWarnsNotFails` proves exactly one warning is emitted. No spec
+behavior is missing. **Verdict: not an issue** — a bookkeeping deviation, correctly disclosed
+rather than silently merged.
+
+**(b) `--days 30` / `--models 200` as named constants.** Neither `design.md` nor
+`specs/measured-usage-shape/spec.md` gives a concrete value anywhere — every reference uses the
+literal placeholder `N`. The chosen values are defensible on their stated rationale (`--days 30`
+matches D-C's own "30-day aggregates" text; `--models 200` is a generous cold-start cap), and
+`TestExecUsageReader_ArgvBuilder` pins them so a future change is a visible test diff, not a
+silent regression. However, this is a **product-facing, not merely mechanical, decision** — the
+window length directly determines which models are eligible for the provider-average fallback
+(Cold-Start Fallback Chain) and how fast staleness self-corrects — and it was made unilaterally at
+implementation time without amending `design.md`. **Verdict: WARNING** — defensible values, wrong
+location for the decision. It belongs as an explicit design.md addendum (e.g., "D-C addendum:
+query window = 30 days / 200 models, chosen because...") so a future reader of the design doc does
+not have to reverse-engineer the rationale from a code comment and a tasks.md deviation note.
+
+**(c) stderr bound reuses `discoverMaxStderr`.** The design's own threat-matrix row states
+"`truncateStderr(·, discoverMaxStderr)` reused" (design.md line 226) — so this is not actually a
+deviation from the design at all; the design already specifies reuse, and the tasks.md deviation
+note additionally explains *why* (a subprocess-boundary policy, not per-command). **Verdict: not
+an issue** — correctly implemented per an explicit design line; the tasks.md note is accurate
+supplementary context, not a divergence.
+
+### Pre-Existing Anti-Pattern Propagated (not originated by this slice)
+
+`internal/api/usage.go` imports `"testing"` in a non-test file (line 21), to call
+`testing.Testing()` inside `Client.usageReader()` (`usage.go:572`). Verified via `git log --
+internal/api/discover.go internal/api/referenceprice.go`: `discover.go` has imported `"testing"`
+this way since commit `2b5a77f` ("add execDiscoverer subprocess boundary for opencode CLI"), and
+`referenceprice.go` since commit `ad5ac33` ("show reference list pricing for flat-rate/OAuth
+providers") — both predate this SDD change entirely. PR 1b did not invent this pattern; it
+followed an established repo convention by mirroring `execDiscoverer`/`fileReferencePricer`
+exactly, which is precisely what design.md instructed ("mirrors noopDiscoverer's rationale
+exactly"). **Verdict: WARNING, correctly attributed** — the pattern now exists in **three**
+production files instead of two, which means `testing` (and therefore the test framework) is
+linked into the released `somm` binary three times over. This is a real, growing technical-debt
+surface, but it is inherited debt this slice was instructed to replicate for consistency, not a
+defect PR 1b introduced. No fix is proposed here per the verify-phase mandate to report, not
+repair.
+
+### Other Findings
+
+- **SUGGESTION** — apply-progress (Engram #2007) states "11 new tests" for PR 1b, but
+  `usage_reader_test.go` contains exactly 10 `func Test...` definitions, and the focused test run
+  this session shows exactly 10 `--- PASS` lines. Minor documentation/count discrepancy in the
+  progress artifact; does not affect code correctness or spec compliance, but should be corrected
+  before this progress record is relied on for a later audit.
+- **SUGGESTION** — `execUsageReader.stale` (`usage.go:428`) is tracked but has no public accessor
+  and no consumer in PR 1b's own scope; the Caching and Staleness requirement's "distinguishable
+  as stale to any caller that surfaces measurement freshness" clause is honored in spirit (the
+  field exists and is correctly set/tested) but not yet in effect for any real caller, since no
+  caller exists yet. This is expected — PR 1b's own rollback-boundary note says "nothing in PR 1b
+  calls PR 1a's UsageIndex ... yet" — but a later PR (2b or beyond) must actually surface `stale`
+  to a caller for the requirement to be fully realized end-to-end; flagged so it is not forgotten.
+
+### Issues Found
+
+**CRITICAL**: None
+
+**WARNING**:
+1. `buildStatsArgv`'s `--days 30`/`--models 200` values are a product-facing decision made at
+   implementation time without a corresponding `design.md` addendum (see Deviation (b)).
+2. The pre-existing `"testing"`-import-in-production-file pattern (from `discover.go`,
+   `referenceprice.go`) now exists in three files after this slice; inherited, not introduced, but
+   worth tracking as a growing surface (see Pre-Existing Anti-Pattern).
+
+**SUGGESTION**:
+1. apply-progress's "11 new tests" claim should be corrected to 10 (see Other Findings).
+2. `execUsageReader.stale` has no consumer yet — track that PR 2b (or later) actually surfaces it
+   per the Caching and Staleness requirement's full text.
+
+### Verdict
+
+**PASS WITH WARNINGS** — All 17 PR 1b tasks are complete and checked off; `go build ./...` and
+both the focused and full `go test ./...` (and `-short`) commands were executed for real this
+session and exited 0; every threat-matrix row applicable to this seam has a passing dedicated
+test; no test can reach the real `opencode` binary (independently confirmed by call-site
+inspection); the `Client.UsageReader` injection convention matches `Discoverer`/`ReferencePricer`
+exactly. Two WARNING-level findings are documentation/traceability gaps (an undocumented
+design-level constant choice, and a pre-existing anti-pattern now present in a third file) — real
+but non-blocking, since neither breaks the spec or leaves an untested code path. Nothing here
+blocks proceeding to PR 2a.
