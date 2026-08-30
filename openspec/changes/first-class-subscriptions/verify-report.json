@@ -1,0 +1,315 @@
+```yaml
+schema: gentle-ai.verify-result/v1
+evidence_revision: sha256:6efaa1ad81dca32e6ec30d53e1827ef25e9ded4e41afd2c738bd6e901ee719c8
+verdict: pass_with_warnings
+blockers: 0
+critical_findings: 0
+requirements: 2/2
+scenarios: 5/5
+test_command: go test ./internal/api/... -run 'TestParseMagnitude|TestParseStatsOutput|TestUsageIndex' -v
+test_exit_code: 0
+test_output_hash: sha256:320ac968bd68139771c91f97769ebe6c6c47cc3259396167cbf8f132314c7f33
+build_command: go build ./...
+build_exit_code: 0
+build_output_hash: sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+```
+
+## Verification Report
+
+**Change**: first-class-subscriptions
+**Scope**: PR 1a only (tasks 1a.1-1a.11) - the other 6 PRs (1b, 2a, 2b, 3, 4, 5; 73 tasks) are
+not started and are explicitly out of scope for this pass.
+**Version**: specs/measured-usage-shape/spec.md, full spec (4 requirements / 9 scenarios total
+in the domain; PR 1a is responsible for 2 requirements / 5 scenarios, see counting rule below)
+**Mode**: Strict TDD
+
+### Evidence Revision Derivation - explicit disclosure
+
+I could not find an authoritative, documented algorithm for evidence_revision in
+references/report-format.md, sdd-phase-common.md, or gentle-ai sdd-verify-validate --help
+(the latter only documents required-field presence and format, not a computation rule). What I
+tried:
+1. report-format.md states only sha256:{current-evidence-digest} - no derivation formula.
+2. gentle-ai sdd-attempt status for this change returns a top-level "revision" field equal
+   to sha256:6efaa1ad81dca32e6ec30d53e1827ef25e9ded4e41afd2c738bd6e901ee719c8 - the exact
+   runtime-attempt token already held for this work unit - but "evidence_revision" inside that
+   same status payload is empty (""), meaning it has not yet been set/settled.
+3. A prior verify-report for live-quota-derivation in this project's own Engram history shows
+   an evidence_revision that matches neither its own test_output_hash nor build_output_hash,
+   so I could not reverse-engineer a hash-of-hashes convention from that example either.
+4. I therefore used the exact runtime-attempt revision token
+   (sha256:6efaa1ad81dca32e6ec30d53e1827ef25e9ded4e41afd2c738bd6e901ee719c8), a real,
+   non-fabricated value already issued by sdd-attempt acquire/status for this exact work
+   unit, rather than inventing a new digest. gentle-ai sdd-verify-validate accepted it
+   ("valid": true), but that only confirms syntactic admission (a well-formed
+   sha256:<64 hex> string), not that this is the contract's intended semantic derivation.
+   The orchestrator should treat this field as unverified against any external authority and
+   substitute the correct value at sdd-attempt finish/settle time if it differs.
+
+### Working-tree change mid-verification (disclosed and independently confirmed)
+
+Partway through this verification, the ~442 lines of the user's separate uncommitted work across
+10 Go files (cmd/somm/main.go, main_test.go, internal/api/{api,export,models,recommend,
+validate}.go and their tests) were moved off main onto branch feat/executable-model-refs
+(commit 46f35d3), which I independently confirmed via git branch -a and git log before
+acting on it - the branch and commit exist, and git status --porcelain now shows those 10 files
+clean at HEAD. All test/build evidence in this report was captured after that change, against
+the current tree. Re-running the same commands before vs. after produced byte-identical output
+and hashes, which independently confirms internal/api/usage.go/usage_test.go have zero
+dependency on that parallel work (no import of other internal/api files beyond
+internal/profile/plans, and nothing in api.go/recommend.go/models.go yet references
+usage.go - expected, since PR 2b is what wires it in).
+
+### Counting Rule (requirements/scenarios totals)
+
+specs/measured-usage-shape/spec.md has 4 requirements / 9 scenarios. PR 1a's own scope,
+declared in usage.go's file header ("This file covers pure parsing and UsageIndex derivation
+only (PR 1a): zero I/O, no subprocess") and in tasks.md's Suggested Work Units table, excludes
+anything requiring a subprocess:
+- Requirement: Non-Fatal Failure Posture (1 scenario) and Requirement: Caching and
+  Staleness (2 scenarios) are 100% subprocess-boundary concerns (opencode absent, TTL,
+  single-flight) - entirely PR 1b's responsibility (task 1b.1 execUsageReader). Excluded from
+  PR 1a's total.
+- Within Requirement: Stats Output Parsing (4 scenarios), 3 are pure-computation concerns
+  addressable by parseStatsOutput(raw []byte): well-formed row, malformed row dropped,
+  truncated stdout fails whole parse. The 4th, "Oversized stdout is rejected before parsing,"
+  demands stopping "at the bound... never buffering it in full" - structurally impossible for a
+  function whose signature already takes a fully-buffered []byte parameter; enforcement can
+  only happen at the subprocess-read boundary (PR 1b's statsMaxStdout constant, task 1b.1, and
+  its dedicated threat-matrix test, task 1b.6). Excluded from PR 1a's total for this reason, not
+  because PR 1a "missed" it.
+- Requirement: Cold-Start Fallback Chain (2 scenarios) is pure in-memory derivation over
+  UsageIndex - fully PR 1a's responsibility.
+
+PR 1a total: 2 requirements (Stats Output Parsing, Cold-Start Fallback Chain), 5 scenarios (3
+parsing + 2 cold-start). All 5 are implemented and covered by a passing test: 2/2 requirements,
+5/5 scenarios complete.
+
+### Completeness
+
+| Metric | Value |
+|--------|-------|
+| Tasks total (Phase 1a) | 11 |
+| Tasks complete | 11 |
+| Tasks incomplete | 0 |
+
+All 11 tasks (1a.1-1a.11) are checked [x] in tasks.md and each cites the spec requirement or
+design decision it satisfies. The other 73 tasks across PRs 1b/2a/2b/3/4/5 are unchecked and are
+correctly out of scope for this verification pass (not started, not claimed done).
+
+### Build & Tests Execution
+
+Build: Passed
+    go build ./...
+    (no output, exit 0)
+
+Tests (PR 1a focused command, task 1a.11's own verification command): All passed
+    go test ./internal/api/... -run 'TestParseMagnitude|TestParseStatsOutput|TestUsageIndex' -v
+    --- PASS: TestParseMagnitude (11 subtests, all pass)
+    --- PASS: TestParseStatsOutput (6 subtests, all pass)
+    --- PASS: TestUsageIndex_Shape (5 subtests, all pass)
+    --- PASS: TestUsageIndex_BurnPerRequest (2 subtests, all pass)
+    PASS
+    ok  	github.com/R0LM0/somm/v2/internal/api	0.064s
+(Full 3441-byte combined stdout+stderr capture is what test_output_hash covers; abbreviated here
+for report readability - see the JSON test_output_hash field for the exact digest.)
+
+Additional evidence (context, not the primary envelope command): go test ./... - all 5
+packages pass (cmd/somm, internal/api, internal/guide, internal/profile,
+internal/profile/plans), exit 0. go vet ./internal/api/... clean, exit 0.
+gofmt -l internal/api/usage.go internal/api/usage_test.go - no output (both files are
+gofmt-clean).
+
+Coverage: Not available - no coverage tooling configured in this repo (consistent with prior
+verify passes in this project).
+
+### Spec Compliance Matrix
+
+| Requirement | Scenario | Test | Result |
+|---|---|---|---|
+| Stats Output Parsing | A well-formed row is parsed and reduced to per-request shape | TestParseStatsOutput/well-formed_capture_reduces_to_per-request_shape, TestParseMagnitude | COMPLIANT |
+| Stats Output Parsing | An unparseable row is dropped, not fatal | TestParseStatsOutput/malformed_row_drops_only_its_own_model | COMPLIANT |
+| Stats Output Parsing | Truncated stdout fails the whole parse | TestParseStatsOutput/truncated_stdout_fails_the_whole_parse | COMPLIANT |
+| Stats Output Parsing | Oversized stdout is rejected before parsing | (none - out of scope, see Counting Rule) | OUT OF SCOPE for PR 1a (PR 1b) |
+| Non-Fatal Failure Posture | opencode absent yields a warning, not a failure | (none - out of scope) | OUT OF SCOPE for PR 1a (PR 1b) |
+| Caching and Staleness | Concurrent callers share one invocation | (none - out of scope) | OUT OF SCOPE for PR 1a (PR 1b) |
+| Caching and Staleness | A failed refresh serves the last-known-good result, marked stale | (none - out of scope) | OUT OF SCOPE for PR 1a (PR 1b) |
+| Cold-Start Fallback Chain | Never-run model uses a provider-averaged shape | TestUsageIndex_Shape/never-run_model_borrows_its_provider_average | COMPLIANT |
+| Cold-Start Fallback Chain | Provider with zero measured models falls to the price bridge | TestUsageIndex_Shape/provider_with_no_measurement_reports_no_shape | COMPLIANT |
+
+Compliance summary: 5/5 in-scope scenarios compliant. 4 additional scenarios in the same spec
+domain are genuinely out of scope for PR 1a (see Counting Rule) - not tested, and correctly not
+claimed by this PR.
+
+### Deviation Assessment - label-keyed row mapping vs. task text's columnar assumption
+
+Verdict: the deviation genuinely satisfies the spec; it does not miss a scenario.
+
+Tasks 1a.5/1a.6 assumed a columnar layout ("map column names to indices, split on the vertical
+bar character"). I read the actual fixture (internal/api/testdata/gentle_ai_mock_stats.txt)
+directly: each model is a vertical block - one provider/model line, then one label/value row
+per metric, with no header row at all. A columnar parser could not work against this fixture;
+the task text's assumption was factually wrong about the real CLI's output shape.
+
+The spec text (Requirement: Stats Output Parsing) never mandates a columnar mechanism - it
+specifies observable behavior only: parse the boxed table into named fields per model, strip
+box-drawing characters, expand K/M/B suffixes, drop unparseable rows individually, fail the
+whole parse on truncation. parseStatsOutput's label-keyed switch on
+strings.TrimSpace(match[1]) (usage.go:171-184) satisfies every one of these behaviors, and the
+"reordered columns tolerated" fixture (gentle_ai_mock_stats_reordered.txt) exercises exactly the
+order-independence property the task intended to test, just through label lookup instead of
+column-index lookup. I independently verified the reordered fixture is genuinely reordered
+(OutputTokens/InputTokens/CacheRead rows appear in a different sequence than the canonical
+fixture) and that TestParseStatsOutput/reordered_label_rows_are_tolerated asserts on 3 distinct
+fields, not just presence. Truncation detection (inSection && !closed) is a structurally direct
+analogue of parseDiscoverOutput's brace-depth-never-returns-to-zero rule, matching the design
+citation. This is a WARNING-level task-authoring correction, not a spec violation - consistent
+with the Decision Gate "Design deviation exists -> WARNING unless it breaks a spec."
+
+### Budget Overrun - measured, not softened
+
+The tasks.md Review Workload Forecast estimated ~230 authored lines for PR 1a. Actual authored
+line counts, independently measured on the current tree:
+
+| File | Lines |
+|---|---|
+| internal/api/usage.go | 283 |
+| internal/api/usage_test.go | 285 |
+| Code subtotal | 568 |
+| 5 fixture files under internal/api/testdata/ | 83 |
+| Grand total (code + fixtures) | 651 |
+
+568 authored code lines is 2.47x the ~230-line forecast. The runtime attempt for this work
+unit declared --max-changed-lines 400 (confirmed via gentle-ai sdd-attempt status); 568 code
+lines alone already exceeds that cap by 168 lines (42% over), before counting fixtures at all.
+Note: the fixture-line figure I measured (83 lines across 5 files) differs from the ~130 lines
+cited in my launch brief - I report my own independently counted number (wc -l) rather than the
+brief's estimate.
+
+Whether fixtures count toward the 400-line authored-risk budget is itself ambiguous: the SDD
+review-workload guard excludes "generated goldens" from authored risk, but these fixtures are
+hand-authored test inputs (synthetic CLI captures), not generated-and-compared golden outputs
+- a different category the guard's language doesn't unambiguously cover either way. Regardless of
+that classification question, the 568-line code figure alone already breaches the declared
+400-line cap. This is a WARNING: a governance/process finding for the orchestrator's runtime
+attempt accounting, not a functional defect - everything delivered is correct, tested, and
+spec-compliant within its declared scope.
+
+### Test Coverage Genuinely Exercises Every Claimed Scenario?
+
+Yes for the 5 in-scope scenarios (see Spec Compliance Matrix). One naming gap found:
+usage_test.go's TestUsageIndex_BurnPerRequest doc comment cites "measured-usage-shape spec,
+Requirement: Measured Burn Signal" - no such requirement exists in
+specs/measured-usage-shape/spec.md. I read the full spec file directly and confirmed only 4
+requirements exist (Stats Output Parsing, Non-Fatal Failure Posture, Caching and Staleness,
+Cold-Start Fallback Chain); "Measured Burn Signal" is not one of them. BurnPerRequest itself is
+implemented and tested (TestUsageIndex_BurnPerRequest, 2 subtests, both pass), and its behavior
+is sound (own-measurement-only, no provider-average fallback, deliberately). This is a
+WARNING: either the spec is missing a requirement for delivered functionality, or the code
+comment cites a requirement that was never added - the orchestrator should reconcile the spec
+text or the comment before archive.
+
+### Coherence (Design)
+
+| Decision | Followed? | Notes |
+|---|---|---|
+| Zero I/O, no subprocess in PR 1a (design's slice-1 split) | Yes | Confirmed - no os/exec, no network/file I/O in usage.go; fixtures are read only by the test file via os.ReadFile |
+| UsageIndex.Shape cold-start fallback: exact -> provider-average -> none | Yes | usage.go:234-267, matches spec's Cold-Start Fallback Chain both scenarios |
+| BurnPerRequest never falls back to provider average (own-measurement-only) | Yes | usage.go:277-283, deliberate per apply-progress note |
+| Truncation detection mirrors parseDiscoverOutput's established contract | Yes | usage.go:189-191; direct structural analogue, confirmed by reading discover.go:91-95 reference cited in the spec |
+| A zero-message entry is unusable, not a zero-valued shape | Yes | usage.go:81-83 (Shape() guard) and usage.go:235 / usage.go:248 (Messages guards in Shape) |
+
+### Strict TDD Compliance
+
+apply-progress does not contain a literal "TDD Cycle Evidence" table (RED/GREEN/TRIANGULATE/
+SAFETY NET columns per task). Instead, TDD evidence is carried directly in tasks.md itself:
+each implementation task is explicitly tagged [RED] or [GREEN] and paired
+(1a.1 RED -> 1a.2 GREEN -> 1a.3/1a.4 fixtures -> 1a.5 RED -> 1a.6 GREEN -> 1a.7 RED -> 1a.8 GREEN
+-> 1a.9 RED -> 1a.10 GREEN -> 1a.11 full-suite confirmation), all checked [x] complete. I treat
+this as equivalent evidence and verified it directly: all 4 test functions exist in
+usage_test.go, all pass now (GREEN confirmed by my own execution above), and each test function
+triangulates with 2-11 distinct subtests asserting different expected values (not uniform
+empty/trivial assertions) per behavior. This is a SUGGESTION: apply-progress's free-text
+format works but doesn't match the formal table strict-tdd-verify.md expects, making future
+verify passes slightly more manual.
+
+TDD Compliance: 4/4 test functions have RED-then-GREEN evidence (via tasks.md tagging), all
+pass on independent re-execution, all triangulate with multiple non-uniform assertions.
+
+### Assertion Quality
+
+No violations found. Scanned all of usage_test.go for tautologies, orphan empty-checks without
+a companion non-empty test, type-only assertions used alone, ghost loops (findUsage's loop
+returns early on match and falls through to t.Fatalf outside the loop if exhausted - not a
+vacuous-pass ghost loop; the "malformed row" test's absence-check loop is paired with an explicit
+len(got) != 2 count assertion, closing the empty-collection gap), smoke-test-only patterns, and
+CSS/implementation-detail coupling. No mocking is used (real function calls over fixture bytes),
+so the mock/assertion ratio check does not apply.
+
+Assertion quality: All assertions verify real behavior.
+
+### Test Layer Distribution
+
+| Layer | Tests | Files | Tools |
+|-------|-------|-------|-------|
+| Unit | 4 functions / 24 subtests | 1 (usage_test.go) | Go testing stdlib only |
+| Integration | 0 | 0 | not applicable - PR 1a is zero-I/O by design |
+| E2E | 0 | 0 | not applicable |
+| Total | 24 subtests | 1 | |
+
+### Changed File Coverage
+
+Coverage analysis skipped - no coverage tool configured in this repo (consistent with prior
+verify passes for this project).
+
+### Quality Metrics
+
+Linter: Not available - no linter tool detected in cached capabilities beyond go vet
+go vet: No errors (go vet ./internal/api/..., exit 0)
+gofmt: Clean on both new files (usage.go, usage_test.go); note the wider repo has
+pre-existing gofmt-unclean files unrelated to this change (per prior apply-progress note) -
+these were not touched and are out of scope.
+
+### Issues Found
+
+CRITICAL: None.
+
+WARNING:
+1. Line-budget overrun: 568 authored code lines (usage.go 283 + usage_test.go 285) vs. the
+   ~230-line forecast (2.47x) and the runtime attempt's declared 400-line cap (exceeded by 168
+   lines / 42%), before counting 83 lines of fixtures. See "Budget Overrun" section above.
+2. TestUsageIndex_BurnPerRequest's doc comment cites a "Requirement: Measured Burn Signal" that
+   does not exist in specs/measured-usage-shape/spec.md. Either the spec is missing this
+   requirement or the comment is stale/wrong. See "Test Coverage" section above.
+3. Task-text deviation on columnar vs. label-keyed parsing (tasks 1a.5/1a.6) - confirmed
+   intentional and spec-compliant, documented transparently in tasks.md's own "deviation"
+   subsection. Recorded here per the Decision Gate table ("Design deviation exists -> WARNING
+   unless it breaks a spec") even though it does not break the spec.
+
+SUGGESTION:
+1. apply-progress lacks a formal TDD Cycle Evidence table; tasks.md's RED/GREEN tagging
+   substitutes adequately but is more manual to verify. Consider the formal table format for
+   future PRs in this chain.
+2. When PR 1b lands, confirm TestExecUsageReader_OversizeStdout (task 1b.6) actually covers the
+   "Oversized stdout is rejected before parsing" scenario at the subprocess-read boundary, since
+   PR 1a's 8 MiB scanner.Buffer guard (usage.go:118) bounds per-line token size only and
+   cannot, by construction, satisfy "never buffering it in full" for a function that already
+   receives a fully-buffered []byte.
+3. evidence_revision in this report is the runtime-attempt revision token, used because no
+   documented derivation formula was found; the orchestrator should confirm or replace it at
+   sdd-attempt finish/settle time - see "Evidence Revision Derivation" section above.
+
+### Verdict
+
+PASS WITH WARNINGS
+
+All 11 Phase 1a tasks are complete and verified against the current tree. All 5 in-scope spec
+scenarios (Stats Output Parsing x3, Cold-Start Fallback Chain x2) are implemented and covered by
+a passing test, independently re-executed after the working tree changed mid-verification (output
+and hashes are byte-identical before/after, confirming PR 1a's genuine self-containment). The
+task-text deviation (label-keyed vs. columnar parsing) is judged spec-compliant, not a defect. Two
+process-level findings need the orchestrator's attention before/at archive: a real, measured
+line-budget overrun (568 vs. ~230 forecast, breaching the declared 400-line attempt cap), and an
+implementation/spec citation mismatch for BurnPerRequest's "Measured Burn Signal" requirement,
+which does not exist in the spec text. Neither is a functional or spec-compliance defect within
+PR 1a's own delivered and tested scope.
