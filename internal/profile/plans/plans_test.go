@@ -160,6 +160,43 @@ func TestWithMeasuredShapes(t *testing.T) {
 	}
 }
 
+// TestWithMeasuredShapes_MultiplierKeyedByBareOCID locks in the FIRST TASK
+// defect fix carried in from PR 2a's deviation note 3: the embedded
+// opencode-zen-go.yaml curates `multipliers` by bare ocID (`hy3: 8`, matching
+// the Multipliers field's own doc comment, "Keyed by ocID"), but the shapes
+// map WithMeasuredShapes is fed at runtime is keyed by the executable
+// "providerID/slug" ref (design D-D's key-space fix for Models). Before this
+// fix, WithMeasuredShapes looked up Multipliers[ref] directly, so a real
+// candidate ref like "opencode-go/hy3" never matched the bare "hy3" key and
+// silently fell back to multiplier 1 — a wrong quota number with no error.
+//
+// Decision (recorded in tasks.md): Multipliers stays keyed by bare ocID, not
+// executable ref. It is the sole per-model curated input in a table that is
+// already scoped to one plan (this file), and the shipped YAML plus this
+// field's own doc comment already committed to that convention in PR 2a.
+// The fix is on the read side: WithMeasuredShapes now tries the ref verbatim
+// first (so a caller who intentionally curates Multipliers by full ref, as
+// the pre-existing TestWithMeasuredShapes case below does, keeps working),
+// then falls back to the ref's bare trailing path segment.
+func TestWithMeasuredShapes_MultiplierKeyedByBareOCID(t *testing.T) {
+	table, err := OpenCodeZenGo()
+	if err != nil {
+		t.Fatalf("OpenCodeZenGo() error: %v", err)
+	}
+
+	derived := table.WithMeasuredShapes(map[string]Shape{
+		"opencode-go/hy3": {Input: 830, Cached: 71500, Output: 295},
+	})
+
+	hy3, ok := derived.Models["opencode-go/hy3"]
+	if !ok {
+		t.Fatal(`expected "opencode-go/hy3" in derived.Models`)
+	}
+	if hy3.Multiplier != 8 {
+		t.Errorf("hy3.Multiplier = %v, want 8 (bare-ocID Multipliers[%q] entry in the embedded YAML)", hy3.Multiplier, "hy3")
+	}
+}
+
 // --- Task 3.4/3.5: TestCostPerRequest golden values + D5 fallback ---
 
 func TestCostPerRequest(t *testing.T) {

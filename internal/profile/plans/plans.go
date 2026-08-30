@@ -14,6 +14,7 @@ package plans
 import (
 	_ "embed"
 	"fmt"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -128,6 +129,35 @@ func parseTable(data []byte) (*Table, error) {
 	return &t, nil
 }
 
+// multiplierFor resolves a promotional multiplier for an executable ref
+// (design D-D's key-space fix carried forward as a bug fix, tasks.md's
+// "FIRST TASK"): Multipliers is deliberately keyed by bare ocID (see the
+// field's own doc comment), because it is the sole per-model curated input
+// in a table already scoped to one plan, and the shipped
+// opencode-zen-go.yaml already commits to that convention (multipliers:
+// {hy3: 8}, not {opencode-go/hy3: 8}). A direct t.Multipliers[ref] lookup
+// therefore misses for a real executable ref like "opencode-go/hy3",
+// silently defaulting to 1 — a wrong quota number with no error, which is
+// exactly the failure class this package exists to eliminate.
+//
+// The exact ref is tried first (so a caller that curates Multipliers by
+// full ref, matching the ref-shaped keys it also used for shapes, keeps
+// working); otherwise the ref's bare trailing path segment is tried.
+// Absent from both, the multiplier defaults to 1.
+func (t *Table) multiplierFor(ref string) float64 {
+	if m := t.Multipliers[ref]; m != 0 {
+		return m
+	}
+	bareOCID := ref
+	if i := strings.LastIndex(ref, "/"); i >= 0 {
+		bareOCID = ref[i+1:]
+	}
+	if m := t.Multipliers[bareOCID]; m != 0 {
+		return m
+	}
+	return 1
+}
+
 // WithMeasuredShapes returns a NEW Table whose Models map is built from
 // measured shapes, keyed by the same string the caller used in shapes
 // (design D-D's key-space fix: internal/api passes an executable ref —
@@ -143,10 +173,7 @@ func parseTable(data []byte) (*Table, error) {
 func (t *Table) WithMeasuredShapes(shapes map[string]Shape) *Table {
 	models := make(map[string]ModelPlan, len(shapes))
 	for ref, shape := range shapes {
-		multiplier := t.Multipliers[ref]
-		if multiplier == 0 {
-			multiplier = 1
-		}
+		multiplier := t.multiplierFor(ref)
 		models[ref] = ModelPlan{
 			Shape:          shape,
 			CacheReadRatio: t.CacheReadRatio,

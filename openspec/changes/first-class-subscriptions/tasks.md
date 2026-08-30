@@ -27,6 +27,21 @@ subprocess) and **1b** (subprocess seam + TTL/single-flight + threat-matrix hard
 5 fit as designed. After this split, every one of the 7 PRs is independently estimated under 400
 authored lines (goldens excluded per the review-budget guard); none required a further split.
 
+**Actual outcome, PR 2b + PR 3 merged into one runtime-attempt work unit (2026-08-30)**: the
+combined forecast was 2b ~150 + 3 ~300 = ~450 lines against an 800-line work-unit budget. The
+actual authored diff across both phases (`internal/api/models.go`, `recommend.go`, `usage.go`,
+`recommend_test.go`, `recommend_surface_test.go`, `internal/profile/plans/plans.go`,
+`plans_test.go` — `tasks.md` itself excluded) was **911 changed lines** (868 insertions + 82
+deletions minus `tasks.md`'s own 39), roughly 2x the ~450 forecast and ~14% over the 800-line
+work-unit budget, driven mainly by: (a) the FIRST TASK carried-in defect fix (not forecast at
+all), (b) `crossClassRank`'s cross-class-precedence machinery being genuinely more code than a
+single-line "sort by X" description suggests, and (c) the number of pre-existing tests whose
+fixtures needed re-keying or reassertion once `usageKey`/the admission gate/the classification
+changed underneath them. No PR was split further mid-session since both phases were already
+merged into a single work unit by explicit instruction, and stopping partway would have left the
+gate/classification change in a materially inconsistent, harder-to-review state than finishing it
+in the same pass. Recorded per the instruction to track and report rather than silently absorb.
+
 ### Suggested Work Units
 
 | Unit | Goal | Likely PR | Focused test command | Runtime harness | Rollback boundary |
@@ -166,33 +181,72 @@ cycle of its own.
 
 ## Phase 2b: Recommend Wiring (PR 2b)
 
-- [ ] 2b.1 [RED] `internal/api/recommend_test.go`: `TestRecommendConfig_UsageReadRunsConcurrentWithListModels` — usage read starts alongside `ListModels` so wall-clock cost is `max`, not `sum` (design D-B, mirrors `api.go:212-221`).
-- [ ] 2b.2 [GREEN] `internal/api/recommend.go` `RecommendConfig`: start `c.usageReader().Read(ctx)` alongside the existing `WaitGroup` pattern (`api.go:196-222` shape); build a `UsageIndex` from the result.
-- [ ] 2b.3 [RED] `TestCollectCandidates_MeasuredShapeFeedsPlansTable` — `plansTable.WithMeasuredShapes(...)` runs before `collectCandidates` when the effective currency is quota.
-- [ ] 2b.4 [GREEN] wire `plansTable = plansTable.WithMeasuredShapes(...)` into the existing plan-table-load branch (`recommend.go:318-328`).
-- [ ] 2b.5 [GREEN] `internal/api/recommend.go:895`: change `plansTable.Requests(slugOf(candidates[i].model), ...)` to `plansTable.Requests(usageKey(candidates[i].model), ...)` — the one-line key-space fix (design D-D); add `usageKey(m EnrichedModel) string` returning the `mergeKey`-shaped provider/slug (`api.go:311-313` pattern).
-- [ ] 2b.6 Recompute the 28 affected model-id goldens in `recommend_test.go` against the `usageKey`-derived lookup.
-- [ ] 2b.7 `go build ./... && go test ./internal/api/... -run 'TestRecommendConfig|TestCollectCandidates|TestFindBestModel' -v` green.
-- [ ] 2b.8 `go test ./... -run TestRecommendConfig_GoldenParity` — usd-currency path unaffected, PASS.
+- [x] 2b.0 [RED->GREEN] carried-in defect fix from PR 2a's deviation note 3
+      (tasks.md's "FIRST TASK"): `internal/profile/plans/plans_test.go`
+      `TestWithMeasuredShapes_MultiplierKeyedByBareOCID` proved
+      `WithMeasuredShapes` looked up `Multipliers` by the executable ref
+      directly, silently missing the embedded YAML's bare-ocID
+      `multipliers: {hy3: 8}` key (multiplier defaulted to 1, a wrong quota
+      number with no error). **Decision**: `Multipliers` stays keyed by bare
+      ocID — it is the sole per-model curated input in a table already
+      scoped to one plan, and the shipped YAML plus the `Multipliers` field's
+      own doc comment already committed to that convention in PR 2a. Fixed
+      on the read side: `plans.go`'s new `(*Table).multiplierFor(ref)` tries
+      the ref verbatim first (so a caller who intentionally curates
+      `Multipliers` by full ref, as the pre-existing `TestWithMeasuredShapes`
+      case does, keeps working), then falls back to the ref's bare trailing
+      path segment. `go test ./internal/profile/plans/... -v` green,
+      including the new test proving `hy3` resolves to multiplier 8 via the
+      real embedded table and a ref-shaped lookup key.
+- [x] 2b.1 [RED] `internal/api/recommend_test.go`: `TestRecommendConfig_UsageReadRunsConcurrentWithListModels` — usage read starts alongside `ListModels` so wall-clock cost is `max`, not `sum` (design D-B, mirrors `api.go:212-221`).
+- [x] 2b.2 [GREEN] `internal/api/recommend.go` `RecommendConfig`: start `c.usageReader().Read(ctx)` alongside the existing `WaitGroup` pattern (`api.go:196-222` shape); build a `UsageIndex` from the result via new `newUsageIndex([]ModelUsage) UsageIndex` helper in `usage.go`.
+- [x] 2b.3 [RED] `TestLoadPlansTableForRoles_MeasuredShapeFeedsPlansTable` (renamed from the task text's suggested `TestCollectCandidates_MeasuredShapeFeedsPlansTable` — see deviation note below) — `plansTable.WithMeasuredShapes(...)` runs before `collectCandidates` when the effective currency is quota.
+- [x] 2b.4 [GREEN] wire `plansTable = plansTable.WithMeasuredShapes(...)` into the existing plan-table-load branch (`recommend.go:318-328`), extracted into new `loadPlansTableForRoles(roles, models, usage)` for direct unit testability.
+- [x] 2b.5 [GREEN] `internal/api/recommend.go:895`: change `plansTable.Requests(slugOf(candidates[i].model), ...)` to `plansTable.Requests(usageKey(candidates[i].model), ...)` — the one-line key-space fix (design D-D); add `usageKey(m EnrichedModel) string` returning the `mergeKey`-shaped provider/slug (`api.go:311-313` pattern) — implemented as a thin wrapper over the pre-existing `executableModelRef`, which already computes exactly that shape.
+- [x] 2b.6 Recomputed the affected model-id goldens in `recommend_test.go`/`recommend_surface_test.go` against the `usageKey`-derived lookup (see deviation note below — actual count was far smaller than the forecast's "28").
+- [x] 2b.7 `go build ./... && go test ./internal/api/... -run 'TestRecommendConfig|TestCollectCandidates|TestFindBestModel' -v` green.
+- [x] 2b.8 `go test ./... -run TestRecommendConfig_GoldenParity` — usd-currency path unaffected, PASS.
+
+### Phase 2b — deviations from the task text, and why
+
+**2b.3's test name.** The task text suggested `TestCollectCandidates_MeasuredShapeFeedsPlansTable`, but the wiring in question (2b.4) lives entirely inside `RecommendConfig`, not `collectCandidates` — `collectCandidates` already accepted an externally-built `*plans.Table` before this PR and is agnostic to how it was constructed. Rather than write an integration-level `RecommendConfig` test requiring a full HTTP+OpenRouter mock just to exercise this one wiring step, the wiring itself was extracted into a small, directly unit-testable function, `loadPlansTableForRoles(roles []profile.Role, models []EnrichedModel, usage UsageIndex) (*plans.Table, error)`, and the test named after it. This mirrors the existing pattern of extracting `resolveQuotaDenominators`/`priceOf` for direct unit testing rather than only testing them through `RecommendConfig`.
+
+**2b.6's actual golden count was much smaller than "28."** The forecast's "28 affected model-id goldens" traces back to `exploration.md`/`proposal.md`'s historical count of every occurrence of an old-style curated model id across `recommend_test.go`, from before the 2a/2b split existed. In the actual current tree, changing `recommend.go:895` from `slugOf` to `usageKey` only broke tests that (a) build a `plansTable.Models` map keyed by a bare `mkModel`-style OCID (which has no `ModelRef`/`ProviderID` and always resolves `usageKey` to `"opencode-go/" + OCID` via `mkModel`'s `Subscription: "both"` default) AND (b) actually exercise the tabulated-quota path. That was 4 test functions: `TestScoreBreakdown_QuotaDerivationAndQualityScore` (`recommend_surface_test.go`), `TestFindBestModel_QuotaCurrencyRanksHighQuotaAboveLowQuotaWinner`, `TestResolveQuotaDenominators_SaturationCapAndHeadroom` (6 table-driven sub-cases, same one model id reused), and `TestResolveQuotaDenominators_UntabulatedFallback` — each fixed by re-keying its `plansTable.Models` map from the bare id to `"opencode-go/" + id`, with no assertion values changed (the arithmetic is untouched; only the lookup key changed). A fifth test, `TestQuotaRankingUsesBareModelSlugForNamespacedModel`, was renamed to `TestQuotaRankingUsesExecutableRefNotBareSlug` and rewritten to assert the corrected behavior directly, since its entire premise (bare-slug lookup is correct for a namespaced model) is exactly the bug 2b.5 fixes. Every other quota test in the file either used an empty `Models` map (untabulated-fallback scenarios, unaffected) or called `buildReason`/`resolveQuotaDenominators` directly with pre-set `scoredModel` fields bypassing the table lookup entirely (also unaffected). This is recorded per the instruction to report rather than silently note a forecast mismatch — consistent with the runtime-attempt note that "every forecast so far has run 2-2.5x low," this one instead ran roughly 5x high.
 
 ## Phase 3: Denominator Classes & Quota Not Published (PR 3)
 
-- [ ] 3.1 [RED] `TestCollectCandidates_ZeroPriceAdmittedWhenPricingPresent` — a `m.Pricing != nil && m.Pricing.Prompt == 0` candidate is now admitted, not dropped (multi-provider-catalog spec, MODIFIED Requirement: Zero-Price Discovered Models Are Excluded With a Distinguishable Reason).
-- [ ] 3.2 [RED] `TestCollectCandidates_NilPricingStillExcluded` — `m.Pricing == nil` still drops the candidate (design D-E, gate purpose 1 stays).
-- [ ] 3.3 [GREEN] `internal/api/recommend.go:776`: narrow the gate to `if m.Pricing == nil { continue }` only. **Note**: this alone is harmless but not useful — `qualityPriceRatio` already returns 0 for a non-positive denominator (`recommend.go:691-697`); the real deliverable is 3.4-3.9.
-- [ ] 3.4 [RED] `TestScoredModel_DenomClass` — `quotaTabulated` (in derived table, positive cost) / `flatRate` (`price == 0`) / `pricedBridge` (everything else) classification (design D-E denominator classes table).
-- [ ] 3.5 [GREEN] add `denomClass` field to `scoredModel` (`recommend.go:280-289`) and a classifier function.
-- [ ] 3.6 [RED] `TestDenominatorOf_FlatRateBurnBridge` — `flatRate` denominator is `burnPerRequest / minBurn` within the class, never a literal `0` under either currency.
-- [ ] 3.7 [GREEN] extend `denominatorOf` (`recommend.go:645-650`) with the `flatRate` burn bridge, sourced from `UsageIndex.BurnPerRequest`.
-- [ ] 3.8 [RED] `TestCrossClassWinner_QualityOnlyTiebreak` — class winners rank within class (`sortByValue`/`sortByQuality` unchanged), then compare cross-class on `qraw` only, tiebreak precedence `flatRate > quotaTabulated > pricedBridge`.
-- [ ] 3.9 [GREEN] implement cross-class winner selection in `findTopModels`/`collectCandidates` per 3.8.
-- [ ] 3.10 [RED] `TestBuildReason_QuotaNotPublished` — a `flatRate`/`pricedBridge` winner under `currency: quota` states "quota not published," never a projected count (plan-quota-currency spec, ADDED Requirement: Quota Not Published State).
-- [ ] 3.11 [GREEN] `internal/api/recommend.go` `buildReason`: add the "quota not published" branch.
-- [ ] 3.12 [RED] `TestBuildReason_MeasuredFreshnessNotCuratedAt` — a measured/averaged-shape winner's freshness claim cites the measurement window, not `plansTable.CuratedAt` (design D-F correction, `recommend.go:1086`).
-- [ ] 3.13 [GREEN] `buildReason` (`recommend.go:1084-1089` region): branch the freshness text on `ShapeSource`, citing `CuratedAt` only for the curated ceiling/multiplier inputs.
-- [ ] 3.14 [RED] `TestCollectCandidates_ExcludedWithNoSignalAtAll` — a `$0` model absent from stats, whose provider has no measured models and no benchmark data, is excluded with a reason distinguishable from both the old flat-rate reason and the generic no-pricing reason (multi-provider-catalog spec scenario).
-- [ ] 3.15 [GREEN] add the distinguishable no-signal exclusion reason.
-- [ ] 3.16 `go build ./... && go test ./internal/api/... -v` full green; confirm no code path performs cross-window/cross-plan quota conversion (plan-quota-currency spec, ADDED Requirement: No Cross-Window or Cross-Plan Quota Conversion — characterization check, no new conversion path introduced).
+- [x] 3.1 [RED] `TestCollectCandidates_ZeroPriceAdmittedWhenPricingPresent` — a `m.Pricing != nil && m.Pricing.Prompt == 0` candidate is now admitted, not dropped (multi-provider-catalog spec, MODIFIED Requirement: Zero-Price Discovered Models Are Excluded With a Distinguishable Reason).
+- [x] 3.2 [RED] `TestCollectCandidates_NilPricingStillExcluded` — `m.Pricing == nil` still drops the candidate (design D-E, gate purpose 1 stays).
+- [x] 3.3 [GREEN] `internal/api/recommend.go`: narrow the gate to `if m.Pricing == nil { continue }` for pricing-absent candidates; the zero-price case is folded into the same gate with the signal check from 3.14/3.15 (see deviation note below — these were implemented together, not as two separate passes).
+- [x] 3.4 [RED] `TestScoredModel_DenomClass` — `quotaTabulated` (in derived table, positive cost) / `flatRate` (`price == 0`) / `pricedBridge` (everything else) classification (design D-E denominator classes table).
+- [x] 3.5 [GREEN] add `denomClass`/`burnDenom` fields to `scoredModel`, `denomClass` type + `classifyDenomClass`/`classPrecedence` functions, and `classifyDenomClasses(candidates)` wired at the end of `collectCandidates`.
+- [x] 3.6 [RED] `TestDenominatorOf_FlatRateBurnBridge` + `TestCollectCandidates_ClassifiesAndBridgesFlatRateCandidates` — `flatRate` denominator is `burnPerRequest / minBurn` within the class, never a literal `0` under either currency.
+- [x] 3.7 [GREEN] extend `denominatorOf` with the `flatRate` burn bridge, sourced from `EnrichedModel.MeasuredBurnPerRequest` (see deviation note below on why this is attached to the model, not threaded via `UsageIndex`, matching `ReferenceInputPerM`'s existing pattern).
+- [x] 3.8 [RED] `TestCrossClassWinner_QualityOnlyTiebreak` — class winners rank within class (`sortByValue`/`sortByQuality` unchanged), then compare cross-class on `qraw` only, tiebreak precedence `flatRate > quotaTabulated > pricedBridge`.
+- [x] 3.9 [GREEN] implement `crossClassRank` and wire it into `findTopModels`'s weighted-role branch (replacing the direct `sortByQuality`/`sortByValue` calls — the empty-weights price-minimizing branch is untouched, see deviation note).
+- [x] 3.10 [RED] `TestBuildReason_QuotaNotPublished` (folded into the existing `TestBuildReason_QuotaFallbackOmitsCuratedDate`, updated in place — see deviation note) — a `flatRate`/`pricedBridge` winner under `currency: quota` states "cuota no publicada" (Spanish for "quota not published," matching this function's existing user-facing language), never a projected count.
+- [x] 3.11 [GREEN] `internal/api/recommend.go` `buildReason`: changed the untabulated-winner branch's text from "sin datos de cuota" to "cuota no publicada".
+- [x] 3.12 [RED] `TestBuildReason_MeasuredFreshnessNotCuratedAt` + `TestBuildReason_ProviderAverageFreshnessLabelledEstimate` — a measured/averaged-shape winner's freshness claim cites the measurement window, not `plansTable.CuratedAt`.
+- [x] 3.13 [GREEN] `buildReason`: branch the freshness text on `EnrichedModel.MeasuredShapeSource`, citing `CuratedAt` only when it is unset (a `hasQuota=true` candidate built directly without going through a real `RecommendConfig` run, e.g. `TestBuildReason_QuotaTabulatedContainsCuratedDate` — a real run's tabulated winner ALWAYS has a `MeasuredShapeSource` set, since the plans schema reduction removed the curated-only-shape path entirely).
+- [x] 3.14 [RED] `TestCollectCandidates_ExcludedWithNoSignalAtAll` — a `$0` model absent from stats, whose provider has no measured models and no benchmark data, is excluded with a reason distinguishable from both the old flat-rate reason and the generic no-pricing reason (multi-provider-catalog spec scenario).
+- [x] 3.15 [GREEN] add `noSignalReason` and `hasAnyRankingSignal(m)`; rewire `discoveredProviderStatuses`'s aggregation from a binary anyPriced/anyZero split to a three-way anyPriced/anyZeroWithSignal/anyZeroNoSignal split (see deviation note).
+- [x] 3.16 `go build ./... && go test ./internal/api/... -v` full green; confirmed no code path performs cross-window/cross-plan quota conversion — `plans.go`'s `CostPerRequest`/`Requests`/`windowDivisor` are byte-identical to pre-Phase-3 (verified via `git diff`, zero lines changed in those functions), and `RecommendConfig` resolves exactly one `*plans.Table` per call, shared by every role/candidate — there is no code path that could compare two different tables' outputs. `TestRequests_AllWindows`'s exact `month == 5h*5`/`month == week*2` assertions (pre-existing) already characterize the fixed-divisor, no-multiplication invariant directly.
+
+### Phase 3 — deviations from the task text, and why
+
+**3.3's gate narrowing and 3.14/3.15's no-signal exclusion were implemented as one coherent change, not two sequential passes.** The task text's literal order narrows the gate to admit ALL `$0` candidates first (3.3), then adds a targeted no-signal exclusion later (3.14/3.15). Implementing 3.3 literally in isolation would have made `TestRecommendConfig_ZeroPriceModelNeverWinsSurfacesFlatRateReason` (a pre-existing test asserting the OLD "any $0 model is unconditionally excluded" behavior) fail immediately and stay broken until 3.14/3.15 landed later in the same session — an unnecessary transient regression with no observable value, since both changes touch the exact same gate expression. Both were written together: `if m.Pricing.Prompt == 0 && m.Pricing.Completion == 0 && !hasAnyRankingSignal(m) { continue }`, immediately after the unconditional `if m.Pricing == nil { continue }` (3.3's own narrowing). Each RED test was still written and observed failing against the code as it stood at that point in the sequence before its corresponding GREEN landed (3.1/3.2 RED against the pre-3.3 gate; 3.14 RED against the post-3.3-only gate, before `hasAnyRankingSignal` existed).
+
+**Admission signal for a `$0` candidate is "measured usage/provider-average OR benchmark data," matching the ADDED Requirement's literal exclusion condition ("neither measured usage, a provider-averaged estimate, nor any other ranking signal, e.g. benchmark data") read as a disjunction.** This directly invalidated the pre-existing `TestRecommendConfig_ZeroPriceModelNeverWinsSurfacesFlatRateReason` test, whose fixture model has a benchmark value (`intelligence: 80`) — under the MODIFIED requirement this model is now genuinely rankable and CAN win, which is the explicit point of this PR. Renamed to `TestRecommendConfig_ZeroPriceModelWithSignalCanWin` and rewritten to assert the new, correct behavior (admitted, wins, `Ranked: true`, no `ExcludedReason`). A new counterpart, `TestCollectCandidates_ExcludedWithNoSignalAtAll` (task 3.14 itself), proves a genuinely signal-less `$0` model still cannot win.
+
+**`flatRateReason` is retired from `discoveredProviderStatuses`'s production code path but the constant is kept, unused in that function, purely so tests/callers can assert the new `noSignalReason` is distinguishable from it — the ADDED requirement's own wording.** Two other pre-existing tests whose fixtures also lack any signal (`TestDiscoveredProviderStatuses_FlatRateProviderCarriesRepresentativeReferencePrice`'s two `nil`-intelligence models) were updated to assert "distinguishable from `flatRateReason`" rather than "equals `flatRateReason`," since that text is never produced anymore.
+
+**`MeasuredBurnPerRequest`/`MeasuredShapeSource` are attached to `EnrichedModel` once per `RecommendConfig` call (`applyMeasuredUsage`), not threaded through `collectCandidates`/`findTopModels`/`findBestModel`/`denominatorOf` as a `UsageIndex` parameter.** The task text's design citation says the burn bridge is "sourced from `UsageIndex.BurnPerRequest`," which literally suggests threading `UsageIndex` through the ranking call chain. That would have required adding a parameter to `collectCandidates`, `findTopModels`, and `findBestModel` — all three already have five-plus parameters and roughly 30 call sites across `recommend.go` and `recommend_test.go`, none of which need a `UsageIndex` for anything other than this one flatRate-denominator computation. Attaching the resolved value directly to `EnrichedModel` instead mirrors this exact file's own pre-existing, already-established pattern for the identical kind of problem: `ReferenceInputPerM`/`ReferenceOutputPerM` are resolved once (`applyReferencePricing`) and attached to `EnrichedModel` rather than threading a `ReferencePricer` through the ranking chain. Every consumer (`hasAnyRankingSignal`, `classifyDenomClasses`, `buildReason`'s freshness branch) reads the attached field directly — zero new parameters on any ranking function. `MeasuredBurnPerRequest` is populated ONLY from `UsageIndex.BurnPerRequest` (exact-measured only, never a provider average), matching that method's own pre-existing "own measurement or nothing" policy recorded in Phase 1a's deviation notes.
+
+**Cross-class ranking (`crossClassRank`) only wraps the weighted-role branch of `findTopModels`, not the empty-weights (`len(role.Weights) == 0`) price-minimizing branch.** That branch sorts by raw `price` ascending (never a ratio), so a flat-rate candidate's `price == 0` already sorts it first — correctly and for the right reason (a $0 request is genuinely the cheapest) — with no incommensurable-ratio problem to solve. Introducing class partitioning there would be unmotivated complexity with no behavior to fix.
+
+**"Cuota no publicada" (Spanish) is the literal user-facing string, not the English "quota not published" from the spec's requirement text.** Every other string `buildReason` emits is Spanish (this function's pre-existing, established convention for all its output, matching the Language Domain Contract's rule that public/contextual comments and copy follow the target context's language — here, the application's existing end-user language). The spec's ADDED Requirement text states the requirement in English shorthand; it is not read as mandating the literal English string appear in a Spanish-language UI surface.
+
+**`buildReason`'s freshness branch reads `MeasuredShapeSource` directly rather than adding a new field to `scoredModel`.** `scoredModel.model` already carries the full `EnrichedModel`, so `best.model.MeasuredShapeSource` is available with no new field, mirroring the same "attach to EnrichedModel, read from `.model`" pattern used for the burn bridge above.
 
 ## Phase 4: Subscription Inventory & Wizard (PR 4)
 

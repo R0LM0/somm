@@ -69,7 +69,10 @@ func TestScoreBreakdown_QuotaDerivationAndQualityScore(t *testing.T) {
 		Plan:      "test",
 		CuratedAt: "2026-01-01",
 		Models: map[string]plans.ModelPlan{
-			"tabulated": {Shape: plans.Shape{Input: 1}, TierUSD: 0.001}, // 100 req/5h
+			// Keyed by executable ref (design D-D), matching usageKey's
+			// default "opencode-go/" prefix for a mkModel-built candidate
+			// (Subscription "both", no explicit ProviderID/ModelRef).
+			"opencode-go/tabulated": {Shape: plans.Shape{Input: 1}, TierUSD: 0.001}, // 100 req/5h
 		},
 	}
 	candidates := collectCandidates([]EnrichedModel{tabulated, untabulated}, role, map[string]int{}, 2, map[string]string{}, plansTable)

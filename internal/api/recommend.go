@@ -3,9 +3,11 @@ package api
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"math"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/R0LM0/somm/v2/internal/profile"
 	"github.com/R0LM0/somm/v2/internal/profile/plans"
@@ -108,7 +110,7 @@ type ProviderStatus struct {
 	// model's reference (list) price for this provider — the cheapest
 	// reference match among its $0-price models, never an average across a
 	// heterogeneous set — populated only alongside ExcludedReason==
-	// flatRateReason when at least one of that provider's models resolved a
+	// noSignalReason when at least one of that provider's models resolved a
 	// reference price (design: reference pricing for flat-rate/OAuth
 	// providers). Both nil when no reference match exists, which is the
 	// pre-existing byte-identical shape (design Migration/Rollout).
@@ -116,17 +118,27 @@ type ProviderStatus struct {
 	ReferenceOutputPerM *float64 `json:"referenceOutputPerM,omitempty"`
 }
 
-// flatRateReason is surfaced for a discovered model with cost.input==0 and
-// cost.output==0 (OAuth/subscription-gated, no per-token billing). Such a
-// model is excluded from ranking via collectCandidates' existing nil/
-// zero-price gate, but the exclusion must be explainable rather than a
-// silent omission (design D12; multi-provider-catalog spec, Requirement:
-// Zero-Price Discovered Models Are Excluded With a Distinguishable Reason).
+// flatRateReason was surfaced, pre-Phase-3, for ANY discovered model with
+// cost.input==0 and cost.output==0 (OAuth/subscription-gated, no per-token
+// billing): every such model was unconditionally excluded. The MODIFIED
+// multi-provider-catalog Requirement retires that unconditional exclusion —
+// a flat-rate model with a ranking signal is now admitted — so this text is
+// never produced by discoveredProviderStatuses anymore. The constant is kept
+// only so tests/callers can assert the NEW reason (noSignalReason) is
+// distinguishable from it, per the requirement's own wording.
 const flatRateReason = "flat-rate subscription, no usage-cap ranking available"
+
+// noSignalReason is surfaced for a discovered $0-price model that carries no
+// ranking signal at all: no measured usage, no provider-averaged estimate,
+// and no benchmark data (design D-E; multi-provider-catalog spec, MODIFIED
+// Requirement: Zero-Price Discovered Models Are Excluded With a
+// Distinguishable Reason, "no signal at all" scenario). Distinguishable from
+// both the retired flatRateReason and the generic noPricingReason.
+const noSignalReason = "flat-rate subscription, no measured usage or ranking signal available"
 
 // noPricingReason is the generic exclusion reason for a discovered provider
 // whose models carry no usable pricing data at all — distinguishable from
-// flatRateReason per the same requirement.
+// noSignalReason per the same requirement.
 const noPricingReason = "no pricing data available"
 
 // discoveredProviderStatuses builds one ProviderStatus entry per distinct
@@ -140,11 +152,12 @@ const noPricingReason = "no pricing data available"
 // Entries are ordered by ProviderID for deterministic output.
 func discoveredProviderStatuses(models []EnrichedModel) []ProviderStatus {
 	type agg struct {
-		name          string
-		anyPriced     bool
-		anyZero       bool
-		refInputPerM  *float64
-		refOutputPerM *float64
+		name              string
+		anyPriced         bool
+		anyZero           bool
+		anyZeroWithSignal bool
+		refInputPerM      *float64
+		refOutputPerM     *float64
 	}
 	byID := make(map[string]*agg)
 	order := make([]string, 0)
@@ -168,9 +181,18 @@ func discoveredProviderStatuses(models []EnrichedModel) []ProviderStatus {
 		}
 		if m.Pricing.Prompt == 0 && m.Pricing.Completion == 0 {
 			a.anyZero = true
+			// A flat-rate model with a ranking signal is now rankable, not
+			// unconditionally excluded (design D-E; multi-provider-catalog
+			// spec, MODIFIED Requirement) — it counts toward the provider
+			// being usable, same as a priced model.
+			if hasAnyRankingSignal(m) {
+				a.anyZeroWithSignal = true
+			}
 			// Pick ONE representative reference price (the cheapest found)
 			// rather than averaging across a heterogeneous model set (design:
-			// reference pricing for flat-rate/OAuth providers).
+			// reference pricing for flat-rate/OAuth providers). Purely
+			// informational, surfaced only when the provider ends up
+			// excluded below.
 			if m.ReferenceInputPerM != nil && m.ReferenceOutputPerM != nil {
 				if a.refInputPerM == nil || *m.ReferenceInputPerM < *a.refInputPerM {
 					in, out := *m.ReferenceInputPerM, *m.ReferenceOutputPerM
@@ -186,11 +208,12 @@ func discoveredProviderStatuses(models []EnrichedModel) []ProviderStatus {
 	statuses := make([]ProviderStatus, 0, len(order))
 	for _, id := range order {
 		a := byID[id]
+		anyRankable := a.anyPriced || a.anyZeroWithSignal
 		st := ProviderStatus{Name: a.name, Configured: true, Ranked: true}
-		if !a.anyPriced {
+		if !anyRankable {
 			st.Ranked = false
 			if a.anyZero {
-				st.ExcludedReason = flatRateReason
+				st.ExcludedReason = noSignalReason
 				st.ReferenceInputPerM = a.refInputPerM
 				st.ReferenceOutputPerM = a.refOutputPerM
 			} else {
@@ -278,14 +301,68 @@ func filterRoles(all []profile.Role, filter []string) []profile.Role {
 //     displayed number is guaranteed to equal the ranked one (design: plans
 //     schema + derivation).
 type scoredModel struct {
-	model    EnrichedModel
-	qraw     float64
-	qnorm    float64
-	price    float64
-	quota    float64
-	pMin     float64
-	hasQuota bool
-	reqPer5H float64
+	model      EnrichedModel
+	qraw       float64
+	qnorm      float64
+	price      float64
+	quota      float64
+	pMin       float64
+	hasQuota   bool
+	reqPer5H   float64
+	denomClass denomClass
+	burnDenom  float64
+}
+
+// denomClass distinguishes a candidate's ranking-denominator space (design
+// D-E): comparing across classes on a ratio is comparing incommensurable
+// units (a saturating quota headroom value, a token-burn ratio, and a
+// dollar-price ratio are not the same axis), which is exactly the defect
+// this classification and crossClassRank (below) exist to prevent.
+type denomClass int
+
+const (
+	// denomPricedBridge is "everything else": a candidate with a positive
+	// live price that is not tabulated in the derived quota table. Its
+	// denominator is the unchanged price/P_min (usd) or quota (usd/quota)
+	// bridge, exactly as before this design decision existed.
+	denomPricedBridge denomClass = iota
+	// denomQuotaTabulated is a candidate present in the derived quota table
+	// with a positive cost (hasQuota==true). Its denominator is the
+	// unchanged saturating H_sat/min(rp5h/fw, H_sat) formula.
+	denomQuotaTabulated
+	// denomFlatRate is a candidate with a genuinely zero live price
+	// (price==0). Its denominator is the burn-per-request/minBurn bridge
+	// (never a literal 0, under either currency).
+	denomFlatRate
+)
+
+// classPrecedence orders denomClass for the cross-class tiebreak (design
+// D-E): "at equal quality a flat request has zero marginal cost and burns no
+// metered budget" — flatRate > quotaTabulated > pricedBridge. Lower value
+// wins a tie.
+func classPrecedence(c denomClass) int {
+	switch c {
+	case denomFlatRate:
+		return 0
+	case denomQuotaTabulated:
+		return 1
+	default: // denomPricedBridge
+		return 2
+	}
+}
+
+// classifyDenomClass determines a candidate's denominator class (design
+// D-E). Classification does not depend on the role's effective currency: a
+// flat-rate candidate must never be scored against a literal 0 under EITHER
+// currency (task 3.4/3.5).
+func classifyDenomClass(price float64, hasQuota bool) denomClass {
+	if hasQuota {
+		return denomQuotaTabulated
+	}
+	if price == 0 {
+		return denomFlatRate
+	}
+	return denomPricedBridge
 }
 
 // RecommendConfig computes the best model for each role in the active
@@ -295,8 +372,28 @@ type scoredModel struct {
 func RecommendConfig(ctx context.Context, client *Client, prof *profile.Profile, roleFilter []string) ([]ProviderStatus, []Recommendation, error) {
 	providers := initialProviderStatuses(client)
 
+	// Read measured per-model usage concurrently with ListModels below, so
+	// wall-clock cost is max(usageRead, ListModels), not their sum (design
+	// D-B; mirrors the existing fetchOC/discoverer WaitGroup shape,
+	// api.go:212-221). Every read failure is non-fatal: usage stays nil and
+	// every role degrades to the untabulated fallback (measured-usage-shape
+	// spec, Requirement: Non-Fatal Failure Posture).
+	var usage UsageIndex
+	var usageWG sync.WaitGroup
+	usageWG.Add(1)
+	go func() {
+		defer usageWG.Done()
+		raw, err := client.usageReader().Read(ctx)
+		if err != nil {
+			slog.Warn("usage read failed, continuing without measured shapes", "error", err)
+			return
+		}
+		usage = newUsageIndex(raw)
+	}()
+
 	// Fetch OpenCode models (both subscriptions) enriched with OpenRouter benchmarks.
 	models, err := client.ListModels(ctx, "both", true)
+	usageWG.Wait()
 	if err != nil {
 		return providers, nil, fmt.Errorf("fetching models: %w", err)
 	}
@@ -304,6 +401,12 @@ func RecommendConfig(ctx context.Context, client *Client, prof *profile.Profile,
 	if len(models) == 0 {
 		return providers, nil, fmt.Errorf("no models available from configured providers")
 	}
+
+	// Attach each model's measured-usage signal before ranking or provider
+	// status classification consult it (design D-E/D-F): both the zero-price
+	// admission gate (collectCandidates) and the flat-rate exclusion reason
+	// (discoveredProviderStatuses) below depend on it.
+	applyMeasuredUsage(models, usage)
 
 	providers = mergeProviderStatuses(client, discoveredProviderStatuses(models))
 
@@ -314,17 +417,12 @@ func RecommendConfig(ctx context.Context, client *Client, prof *profile.Profile,
 
 	// The embedded plan quota table is loaded only when at least one role's
 	// effective currency resolves to "quota" — zero I/O otherwise (design
-	// Decision 1 parity table; task 3.8).
-	var plansTable *plans.Table
-	for _, role := range roles {
-		if effectiveCurrency(role) == profile.CurrencyQuota {
-			pt, err := plans.OpenCodeZenGo()
-			if err != nil {
-				return providers, nil, fmt.Errorf("loading opencode plan quota table: %w", err)
-			}
-			plansTable = pt
-			break
-		}
+	// Decision 1 parity table; task 3.8). When loaded, it is fed measured
+	// shapes from usage before any candidate is scored (design D-D; tasks
+	// 2b.3/2b.4).
+	plansTable, err := loadPlansTableForRoles(roles, models, usage)
+	if err != nil {
+		return providers, nil, err
 	}
 
 	// Track which models are already assigned, and which provider family
@@ -363,6 +461,83 @@ func RecommendConfig(ctx context.Context, client *Client, prof *profile.Profile,
 	})
 
 	return providers, recs, nil
+}
+
+// loadPlansTableForRoles loads the embedded OpenCode plan quota table only
+// when at least one role's effective currency resolves to "quota" — zero I/O
+// otherwise (design Decision 1 parity table). When loaded, it is immediately
+// derived via WithMeasuredShapes, fed by usage keyed through usageKey
+// (design D-D): a model's measured or provider-averaged shape is what makes
+// it resolve as a tabulated candidate, never a curated per-model shape
+// (that curated concept no longer exists after the plans schema reduction).
+// usage may be nil (a failed or disabled usage read) — UsageIndex.Shape on a
+// nil map safely reports no shape for every ref, degrading every candidate
+// to the untabulated fallback rather than panicking.
+func loadPlansTableForRoles(roles []profile.Role, models []EnrichedModel, usage UsageIndex) (*plans.Table, error) {
+	needsQuota := false
+	for _, role := range roles {
+		if effectiveCurrency(role) == profile.CurrencyQuota {
+			needsQuota = true
+			break
+		}
+	}
+	if !needsQuota {
+		return nil, nil
+	}
+
+	pt, err := plans.OpenCodeZenGo()
+	if err != nil {
+		return nil, fmt.Errorf("loading opencode plan quota table: %w", err)
+	}
+
+	shapes := make(map[string]plans.Shape, len(models))
+	for _, m := range models {
+		if shape, _, ok := usage.Shape(usageKey(m)); ok {
+			shapes[usageKey(m)] = shape
+		}
+	}
+	return pt.WithMeasuredShapes(shapes), nil
+}
+
+// usageKey returns the executable "providerID/slug" identity used to key
+// UsageIndex and plans.Table.Models (design D-D's key-space fix): the same
+// mergeKey-shaped join key that already prevents openai/gpt-5.6 and
+// opencode-go/gpt-5.6 from colliding (api.go:311-313) is the correct
+// identity for a measured-usage lookup too.
+func usageKey(m EnrichedModel) string {
+	return executableModelRef(m)
+}
+
+// applyMeasuredUsage attaches each model's measured-usage signal (design
+// D-E/D-F): MeasuredBurnPerRequest only when this exact ref was measured
+// (never a provider average, matching UsageIndex.BurnPerRequest's own
+// documented policy), MeasuredShapeSource whenever a shape resolves through
+// the cold-start chain (measured or provider-average). usage may be nil — a
+// nil UsageIndex safely reports no signal for every ref.
+func applyMeasuredUsage(models []EnrichedModel, usage UsageIndex) {
+	for i := range models {
+		ref := usageKey(models[i])
+		if burn, ok := usage.BurnPerRequest(ref); ok {
+			models[i].MeasuredBurnPerRequest = &burn
+		}
+		if _, src, ok := usage.Shape(ref); ok {
+			models[i].MeasuredShapeSource = src.String()
+		}
+	}
+}
+
+// hasAnyRankingSignal reports whether m carries at least one signal that
+// could rank it: measured usage, a provider-averaged estimate, or benchmark
+// data (multi-provider-catalog spec, MODIFIED Requirement: Zero-Price
+// Discovered Models Are Excluded With a Distinguishable Reason — the "no
+// signal at all" exclusion condition). Used only for a $0-price candidate;
+// a priced candidate never needs this check.
+func hasAnyRankingSignal(m EnrichedModel) bool {
+	return m.MeasuredBurnPerRequest != nil ||
+		m.MeasuredShapeSource != "" ||
+		m.Benchmarks.Intelligence != nil ||
+		m.Benchmarks.Coding != nil ||
+		m.Benchmarks.Agentic != nil
 }
 
 // findBestModel selects the best model for a given role, respecting the
@@ -411,14 +586,66 @@ func findTopModels(models []EnrichedModel, role profile.Role, used map[string]in
 	curr := effectiveCurrency(role)
 	switch objective(role) {
 	case profile.ObjectiveQuality:
-		sortByQuality(candidates, curr)
-	case profile.ObjectiveBudget:
-		sortByValue(candidates, curr)
-	default: // profile.ObjectiveValue, and the fallback for a nil Selection.
-		sortByValue(candidates, curr)
+		return crossClassRank(candidates, sortByQuality, curr)
+	default: // profile.ObjectiveBudget, profile.ObjectiveValue, and the fallback for a nil Selection all share sortByValue.
+		return crossClassRank(candidates, sortByValue, curr)
+	}
+}
+
+// crossClassRank produces the final ranked candidate order for a weighted
+// role (design D-E): each denominator class is ranked internally with the
+// EXACT unmodified comparator (sortByValue/sortByQuality) — a class's own
+// denominator values are only commensurable with each other. The overall
+// winner is the class winner with the highest qraw — the one axis
+// commensurable across a token burn and a dollar price — tiebroken by class
+// precedence flatRate > quotaTabulated > pricedBridge (design D-E; Open
+// Questions records cross-class precedence as the design's weakest point, an
+// explicitly unresolved product decision NOT resolved here). The full
+// returned order places the winning class first (winner first within it),
+// then every other class in precedence order, each keeping its own internal
+// rank. When every candidate shares one class (the common case — the
+// pre-existing behavior for every role that never admits a flat-rate
+// candidate), this degenerates to exactly the single unmodified sort call,
+// so the golden-parity guarantee holds.
+func crossClassRank(candidates []scoredModel, sortFn func([]scoredModel, string), currency string) []scoredModel {
+	if len(candidates) == 0 {
+		return candidates
 	}
 
-	return candidates
+	byClass := make(map[denomClass][]scoredModel, 3)
+	for _, c := range candidates {
+		byClass[c.denomClass] = append(byClass[c.denomClass], c)
+	}
+
+	classOrder := []denomClass{denomFlatRate, denomQuotaTabulated, denomPricedBridge}
+	var winners []scoredModel
+	for _, class := range classOrder {
+		bucket := byClass[class]
+		if len(bucket) == 0 {
+			continue
+		}
+		sortFn(bucket, currency)
+		byClass[class] = bucket
+		winners = append(winners, bucket[0])
+	}
+
+	sort.Slice(winners, func(i, j int) bool {
+		if winners[i].qraw != winners[j].qraw {
+			return winners[i].qraw > winners[j].qraw
+		}
+		return classPrecedence(winners[i].denomClass) < classPrecedence(winners[j].denomClass)
+	})
+	winningClass := winners[0].denomClass
+
+	ranked := make([]scoredModel, 0, len(candidates))
+	ranked = append(ranked, byClass[winningClass]...)
+	for _, class := range classOrder {
+		if class == winningClass {
+			continue
+		}
+		ranked = append(ranked, byClass[class]...)
+	}
+	return ranked
 }
 
 // recommendationFromScored projects the winner and optional runner-up into
@@ -643,6 +870,14 @@ func familyOf(m EnrichedModel) string {
 // denominator (weighted-scoring spec, Requirement: Currency-Selected
 // Denominator).
 func denominatorOf(c scoredModel, currency string) float64 {
+	// A flatRate candidate's denominator is the burn/minBurn bridge under
+	// BOTH currencies (design D-E): its live price is genuinely 0 and its
+	// quota-currency value is never resolved as tabulated, so returning
+	// either literally would always rank it last uselessly — precisely the
+	// defect this bridge exists to prevent.
+	if c.denomClass == denomFlatRate {
+		return c.burnDenom
+	}
 	if currency == profile.CurrencyQuota {
 		return c.quota
 	}
@@ -772,8 +1007,18 @@ func collectCandidates(models []EnrichedModel, role profile.Role, used map[strin
 	candidates := make([]scoredModel, 0)
 
 	for _, m := range models {
-		// (1) Skip models without usable pricing.
-		if m.Pricing == nil || m.Pricing.Prompt == 0 {
+		// (1) Skip models with no pricing data at all — genuinely unusable
+		// (design D-E, gate purpose 1 stays; multi-provider-catalog spec).
+		if m.Pricing == nil {
+			continue
+		}
+		// A flat-rate ($0 input and output) discovered model is no longer
+		// excluded solely for its zero per-token price (design D-E, gate
+		// purpose 2 goes; multi-provider-catalog spec, MODIFIED Requirement).
+		// It is excluded only when it carries no ranking signal at all: no
+		// measured usage, no provider-averaged estimate, and no benchmark
+		// data (same requirement's "no signal at all" scenario; task 3.14).
+		if m.Pricing.Prompt == 0 && m.Pricing.Completion == 0 && !hasAnyRankingSignal(m) {
 			continue
 		}
 		price := m.Pricing.Prompt * 1_000_000 // per 1M tokens
@@ -841,8 +1086,39 @@ func collectCandidates(models []EnrichedModel, role profile.Role, used map[strin
 	if effectiveCurrency(role) == profile.CurrencyQuota {
 		resolveQuotaDenominators(candidates, role, plansTable)
 	}
+	classifyDenomClasses(candidates)
 
 	return candidates
+}
+
+// classifyDenomClasses assigns every candidate's denomClass (design D-E) and,
+// for the flatRate class, its burn/minBurn denominator bridge — sourced from
+// EnrichedModel.MeasuredBurnPerRequest, never fabricated. minBurn is computed
+// once over the flatRate class only (never the whole candidate set), mirroring
+// resolveQuotaDenominators' P_min computation. A flatRate candidate with no
+// measured burn (admitted via a benchmark-only signal, task 3.14) keeps
+// burnDenom at its zero value — it ranks last within its own class, the same
+// honest "no usable denominator" convention qualityPriceRatio already applies
+// everywhere else, never a fabricated number.
+func classifyDenomClasses(candidates []scoredModel) {
+	minBurn := math.Inf(1)
+	for i := range candidates {
+		candidates[i].denomClass = classifyDenomClass(candidates[i].price, candidates[i].hasQuota)
+		if candidates[i].denomClass == denomFlatRate && candidates[i].model.MeasuredBurnPerRequest != nil {
+			if burn := *candidates[i].model.MeasuredBurnPerRequest; burn < minBurn {
+				minBurn = burn
+			}
+		}
+	}
+	if math.IsInf(minBurn, 1) || minBurn <= 0 {
+		return
+	}
+	for i := range candidates {
+		if candidates[i].denomClass != denomFlatRate || candidates[i].model.MeasuredBurnPerRequest == nil {
+			continue
+		}
+		candidates[i].burnDenom = *candidates[i].model.MeasuredBurnPerRequest / minBurn
+	}
 }
 
 // priceOf projects an EnrichedModel's live pricing into a plans.Price value
@@ -892,7 +1168,7 @@ func resolveQuotaDenominators(candidates []scoredModel, role profile.Role, plans
 	fw := profile.FrequencyWeight(role.Frequency)
 	for i := range candidates {
 		if plansTable != nil {
-			if rp5h, ok := plansTable.Requests(slugOf(candidates[i].model), priceOf(candidates[i].model), plans.Window5H); ok {
+			if rp5h, ok := plansTable.Requests(usageKey(candidates[i].model), priceOf(candidates[i].model), plans.Window5H); ok {
 				candidates[i].reqPer5H = rp5h
 				headroom := rp5h / fw
 				if headroom > hSat {
@@ -1083,9 +1359,30 @@ func buildReason(role profile.Role, best *scoredModel, plansTable *plans.Table) 
 	// currency spec, Requirement: Staleness Surfacing, both scenarios).
 	if effectiveCurrency(role) == profile.CurrencyQuota {
 		if best.hasQuota && plansTable != nil {
-			return fmt.Sprintf("Mejor calidad/cuota: %s, ~%.0f req/5h (derivado del precio actual; supuestos curados %s), $%.3f/M input%s%s — %s", metric, best.reqPer5H, plansTable.CuratedAt, price, ctxInfo, subInfo, role.Description)
+			// D-F correction: a measured or provider-averaged shape's
+			// freshness claim cites the measurement window, never
+			// plansTable.CuratedAt — that date describes only the curated
+			// ceiling/multiplier inputs, never the shape itself (after the
+			// plans schema reduction, a tabulated candidate's shape is
+			// ALWAYS measured or averaged, never curated-only). A model with
+			// no MeasuredShapeSource set (e.g. hasQuota constructed directly
+			// by an older caller/test, never a real RecommendConfig run)
+			// keeps the pre-D-F curated-date phrasing unchanged, so it never
+			// fabricates a freshness claim it cannot back.
+			switch m.MeasuredShapeSource {
+			case ShapeMeasured.String():
+				return fmt.Sprintf("Mejor calidad/cuota: %s, ~%.0f req/5h (derivado del precio actual; forma medida en los últimos %d días), $%.3f/M input%s%s — %s", metric, best.reqPer5H, statsWindowDays(), price, ctxInfo, subInfo, role.Description)
+			case ShapeProviderAverage.String():
+				return fmt.Sprintf("Mejor calidad/cuota: %s, ~%.0f req/5h (derivado del precio actual; forma estimada, promedio del proveedor en los últimos %d días), $%.3f/M input%s%s — %s", metric, best.reqPer5H, statsWindowDays(), price, ctxInfo, subInfo, role.Description)
+			default:
+				return fmt.Sprintf("Mejor calidad/cuota: %s, ~%.0f req/5h (derivado del precio actual; supuestos curados %s), $%.3f/M input%s%s — %s", metric, best.reqPer5H, plansTable.CuratedAt, price, ctxInfo, subInfo, role.Description)
+			}
 		}
-		return fmt.Sprintf("Mejor relación calidad/precio (sin datos de cuota): %s, $%.3f/M input%s%s — %s", metric, price, ctxInfo, subInfo, role.Description)
+		// plan-quota-currency spec, ADDED Requirement: Quota Not Published
+		// State — a non-tabulated winner (flatRate or pricedBridge class)
+		// states "cuota no publicada" and never a projected request count
+		// (task 3.10/3.11).
+		return fmt.Sprintf("Mejor relación calidad/precio (cuota no publicada): %s, $%.3f/M input%s%s — %s", metric, price, ctxInfo, subInfo, role.Description)
 	}
 
 	// Reason text is selected per the role's effective objective (design

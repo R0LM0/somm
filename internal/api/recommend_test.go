@@ -6,7 +6,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/R0LM0/somm/v2/internal/profile"
 	"github.com/R0LM0/somm/v2/internal/profile/plans"
@@ -44,6 +46,108 @@ func TestRecommendConfig_MissingOCKey(t *testing.T) {
 	_, _, err := RecommendConfig(context.Background(), client, mustPreset(t), nil)
 	if err == nil || !strings.Contains(err.Error(), "No models fetched") {
 		t.Fatalf("expected no-model discovery error, got %v", err)
+	}
+}
+
+// slowDiscoverer is a ProviderDiscoverer fake that sleeps before returning,
+// used to give ListModels a measurable wall-clock cost in the concurrency
+// test below.
+type slowDiscoverer struct {
+	delay time.Duration
+}
+
+func (d slowDiscoverer) Discover(ctx context.Context) ([]DiscoveredModel, error) {
+	time.Sleep(d.delay)
+	return []DiscoveredModel{{ProviderID: "openai", ID: "gpt-5.6", Name: "GPT-5.6", InputPerM: 2, OutputPerM: 6}}, nil
+}
+
+// slowUsageReader is a UsageReader fake that sleeps before returning,
+// mirroring slowDiscoverer. called records whether Read was actually
+// invoked, so a test can prove the concurrent read is wired in at all rather
+// than trivially passing a timing bound because nothing called it.
+type slowUsageReader struct {
+	delay  time.Duration
+	called *atomic.Bool
+}
+
+func (r slowUsageReader) Read(ctx context.Context) ([]ModelUsage, error) {
+	if r.called != nil {
+		r.called.Store(true)
+	}
+	time.Sleep(r.delay)
+	return nil, nil
+}
+
+// TestRecommendConfig_UsageReadRunsConcurrentWithListModels locks in design
+// D-B: the usage read starts alongside ListModels so wall-clock cost is
+// max(usageRead, ListModels), not their sum — mirroring the existing
+// discovery+fetchOC WaitGroup shape (api.go:212-221). Both the discoverer and
+// the usage reader sleep 100ms; a sequential implementation would take
+// >=200ms, a concurrent one stays well under that.
+func TestRecommendConfig_UsageReadRunsConcurrentWithListModels(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"data":[]}`))
+	}))
+	defer srv.Close()
+
+	const delay = 100 * time.Millisecond
+	var called atomic.Bool
+	client := &Client{
+		HTTPClient:  rewriteTransport(srv),
+		Discoverer:  slowDiscoverer{delay: delay},
+		UsageReader: slowUsageReader{delay: delay, called: &called},
+	}
+
+	start := time.Now()
+	_, _, err := RecommendConfig(context.Background(), client, mustPreset(t), nil)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if !called.Load() {
+		t.Fatal("UsageReader.Read was never invoked by RecommendConfig")
+	}
+	if elapsed >= 2*delay {
+		t.Errorf("RecommendConfig took %v, want well under %v (usage read must run concurrently with ListModels, not sequentially)", elapsed, 2*delay)
+	}
+}
+
+// TestLoadPlansTableForRoles_MeasuredShapeFeedsPlansTable locks in tasks.md
+// 2b.3/2b.4 (design D-D): loadPlansTableForRoles derives the embedded quota
+// table via WithMeasuredShapes, fed by usage keyed through usageKey — so a
+// model's measured shape is what makes it resolve in the derived table, not
+// the old curated per-model shape.
+func TestLoadPlansTableForRoles_MeasuredShapeFeedsPlansTable(t *testing.T) {
+	roles := []profile.Role{{ID: "r", Selection: &profile.Selection{Currency: profile.CurrencyQuota}}}
+	model := EnrichedModel{OCID: "hy3", Subscription: "go", Pricing: &Money{Prompt: 0.00014, Completion: 0.00058}}
+	usage := UsageIndex{
+		"opencode-go/hy3": {Ref: "opencode-go/hy3", Messages: 100, InputTokens: 83000, CacheRead: 7150000, OutputTokens: 29500},
+	}
+
+	table, err := loadPlansTableForRoles(roles, []EnrichedModel{model}, usage)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if table == nil {
+		t.Fatal("expected a non-nil plansTable for a quota-currency role")
+	}
+	if _, ok := table.Models["opencode-go/hy3"]; !ok {
+		t.Fatal(`expected "opencode-go/hy3" in table.Models — the measured shape must feed WithMeasuredShapes`)
+	}
+}
+
+// TestLoadPlansTableForRoles_NoQuotaRoleSkipsLoad locks in the existing
+// zero-I/O guarantee (design Decision 1 parity table): the embedded table is
+// never loaded when no role needs quota currency.
+func TestLoadPlansTableForRoles_NoQuotaRoleSkipsLoad(t *testing.T) {
+	roles := []profile.Role{{ID: "r", Selection: &profile.Selection{Currency: profile.CurrencyUSD}}}
+	table, err := loadPlansTableForRoles(roles, nil, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if table != nil {
+		t.Errorf("table = %+v, want nil when no role needs quota currency", table)
 	}
 }
 
@@ -136,18 +240,27 @@ func TestMergeProviderStatusesDeduplicatesCanonicalProviders(t *testing.T) {
 	}
 }
 
-func TestQuotaRankingUsesBareModelSlugForNamespacedModel(t *testing.T) {
+// TestQuotaRankingUsesExecutableRefNotBareSlug supersedes the pre-2b test of
+// the same intent (renamed from
+// TestQuotaRankingUsesBareModelSlugForNamespacedModel): tasks.md's "FIRST
+// TASK" sibling defect at recommend.go:895 — plansTable is now built via
+// WithMeasuredShapes (design D-D), which keys Models by executable ref
+// (providerID/slug), never by bare slug. A lookup keyed by bare slug would
+// silently miss a real derived table and fall back to the untabulated
+// bridge — a wrong quota number with no error. This locks in the corrected
+// usageKey-based lookup (tasks.md 2b.5).
+func TestQuotaRankingUsesExecutableRefNotBareSlug(t *testing.T) {
 	role := profile.Role{ID: "quota", Weights: map[string]float64{profile.MetricIntelligence: 1}, Selection: &profile.Selection{Currency: profile.CurrencyQuota}}
 	model := mkProviderModel("opencode-go", "OpenCode Go", "opencode-go/grok-4.5", float64Ptr(80), 2)
 	model.ModelSlug = "grok-4.5"
 	model.ModelRef = "opencode-go/grok-4.5"
 	plansTable := &plans.Table{Models: map[string]plans.ModelPlan{
-		"grok-4.5": {Shape: plans.Shape{Input: 1}, TierUSD: 1},
+		"opencode-go/grok-4.5": {Shape: plans.Shape{Input: 1}, TierUSD: 1},
 	}}
 
 	candidates := collectCandidates([]EnrichedModel{model}, role, map[string]int{}, 2, map[string]string{}, plansTable)
 	if len(candidates) != 1 || !candidates[0].hasQuota {
-		t.Fatalf("candidates = %+v, want namespaced model resolved through bare quota slug", candidates)
+		t.Fatalf("candidates = %+v, want namespaced model resolved through its executable ref, not its bare slug", candidates)
 	}
 }
 
@@ -569,6 +682,120 @@ func TestBuildReason_BudgetObjective(t *testing.T) {
 	}
 }
 
+// TestCollectCandidates_ZeroPriceAdmittedWhenPricingPresent locks in
+// multi-provider-catalog spec's MODIFIED Requirement: a $0-price discovered
+// model with a benchmark signal is now admitted as a candidate, not dropped
+// solely for its zero per-token price (design D-E: the gate purpose that
+// goes is exactly this one; task 3.1).
+func TestCollectCandidates_ZeroPriceAdmittedWhenPricingPresent(t *testing.T) {
+	role := profile.Role{ID: "r", Weights: map[string]float64{profile.MetricIntelligence: 1.0}}
+	zeroPrice := mkModel("flat-rate-model", float64Ptr(70), nil, nil, 0, 200000)
+
+	candidates := collectCandidates([]EnrichedModel{zeroPrice}, role, map[string]int{}, 2, map[string]string{}, nil)
+	if len(candidates) != 1 || candidates[0].model.OCID != "flat-rate-model" {
+		t.Fatalf("candidates = %+v, want the $0-price model admitted", candidates)
+	}
+}
+
+// TestCollectCandidates_NilPricingStillExcluded locks in design D-E: the
+// gate's OTHER purpose — a candidate with no pricing data at all is
+// genuinely unusable and stays excluded (task 3.2).
+func TestCollectCandidates_NilPricingStillExcluded(t *testing.T) {
+	role := profile.Role{ID: "r", Weights: map[string]float64{profile.MetricIntelligence: 1.0}}
+	noPrice := EnrichedModel{OCID: "no-price-model", OCName: "no-price-model", Benchmarks: ModelBenchmarks{Intelligence: float64Ptr(70)}}
+
+	candidates := collectCandidates([]EnrichedModel{noPrice}, role, map[string]int{}, 2, map[string]string{}, nil)
+	if len(candidates) != 0 {
+		t.Fatalf("candidates = %+v, want nil-Pricing model excluded", candidates)
+	}
+}
+
+// TestScoredModel_DenomClass locks in design D-E's denominator-class table:
+// quotaTabulated (in the derived table, positive cost i.e. hasQuota==true)
+// takes precedence, then flatRate (price==0), then pricedBridge (everything
+// else) (task 3.4).
+func TestScoredModel_DenomClass(t *testing.T) {
+	tests := []struct {
+		name     string
+		price    float64
+		hasQuota bool
+		want     denomClass
+	}{
+		{"tabulated candidate is quotaTabulated regardless of price", 3.0, true, denomQuotaTabulated},
+		{"untabulated zero-price candidate is flatRate", 0, false, denomFlatRate},
+		{"untabulated priced candidate is pricedBridge", 4.0, false, denomPricedBridge},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := classifyDenomClass(tt.price, tt.hasQuota); got != tt.want {
+				t.Errorf("classifyDenomClass(%v, %v) = %v, want %v", tt.price, tt.hasQuota, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestDenominatorOf_FlatRateBurnBridge locks in design D-E: a flatRate-class
+// candidate's denominator is always its precomputed burn/minBurn bridge,
+// under BOTH currencies — never a literal price (0, for a genuinely
+// flat-rate candidate) or a literal quota (also 0, since resolveQuotaDenominators
+// never resolves flatRate candidates as tabulated). This is what makes a
+// flat-rate candidate rankable at all rather than always scoring last with a
+// non-positive denominator (task 3.6).
+func TestDenominatorOf_FlatRateBurnBridge(t *testing.T) {
+	c := scoredModel{price: 0, quota: 0, denomClass: denomFlatRate, burnDenom: 2.5}
+
+	if got := denominatorOf(c, profile.CurrencyUSD); got != 2.5 {
+		t.Errorf("denominatorOf(usd) = %v, want 2.5 (burn bridge, not literal price 0)", got)
+	}
+	if got := denominatorOf(c, profile.CurrencyQuota); got != 2.5 {
+		t.Errorf("denominatorOf(quota) = %v, want 2.5 (burn bridge, not literal quota 0)", got)
+	}
+}
+
+// TestCollectCandidates_ClassifiesAndBridgesFlatRateCandidates proves
+// collectCandidates itself wires denomClass and the burn bridge for every
+// returned candidate (task 3.6/3.7): a priced candidate is pricedBridge; two
+// flat-rate candidates with measured burn are flatRate, with burnDenom =
+// burn/minBurn computed over the flatRate class only (never across the
+// whole candidate set, and never a literal 0).
+func TestCollectCandidates_ClassifiesAndBridgesFlatRateCandidates(t *testing.T) {
+	role := profile.Role{ID: "r", Weights: map[string]float64{profile.MetricIntelligence: 1.0}}
+	priced := mkModel("priced", float64Ptr(60), nil, nil, 3.0, 200000)
+
+	burnLow, burnHigh := 100.0, 400.0
+	flatLow := mkModel("flat-low-burn", float64Ptr(50), nil, nil, 0, 200000)
+	flatLow.MeasuredBurnPerRequest = &burnLow
+	flatHigh := mkModel("flat-high-burn", float64Ptr(50), nil, nil, 0, 200000)
+	flatHigh.MeasuredBurnPerRequest = &burnHigh
+
+	candidates := collectCandidates([]EnrichedModel{priced, flatLow, flatHigh}, role, map[string]int{}, 2, map[string]string{}, nil)
+	byID := make(map[string]scoredModel, len(candidates))
+	for _, c := range candidates {
+		byID[c.model.OCID] = c
+	}
+	if len(candidates) != 3 {
+		t.Fatalf("candidates = %+v, want all 3 admitted", candidates)
+	}
+
+	if got := byID["priced"].denomClass; got != denomPricedBridge {
+		t.Errorf("priced.denomClass = %v, want denomPricedBridge", got)
+	}
+	if got := byID["flat-low-burn"].denomClass; got != denomFlatRate {
+		t.Errorf("flat-low-burn.denomClass = %v, want denomFlatRate", got)
+	}
+	if got := byID["flat-high-burn"].denomClass; got != denomFlatRate {
+		t.Errorf("flat-high-burn.denomClass = %v, want denomFlatRate", got)
+	}
+
+	// minBurn = 100 (flat-low-burn), computed over the flatRate class only.
+	if got := byID["flat-low-burn"].burnDenom; got != 1.0 {
+		t.Errorf("flat-low-burn.burnDenom = %v, want 1.0 (100/100, the class minimum)", got)
+	}
+	if got := byID["flat-high-burn"].burnDenom; got != 4.0 {
+		t.Errorf("flat-high-burn.burnDenom = %v, want 4.0 (400/100)", got)
+	}
+}
+
 func TestCollectCandidates_HardConstraints(t *testing.T) {
 	minCtx := int64(100000)
 	maxPrice := 5.0
@@ -725,29 +952,76 @@ func TestRecommendConfig_NoMatchingProviderResolvesToFallbackReason(t *testing.T
 	}
 }
 
-// TestRecommendConfig_ZeroPriceModelNeverWinsSurfacesFlatRateReason locks in
-// multi-provider-catalog spec, Requirement: Zero-Price Discovered Models Are
-// Excluded With a Distinguishable Reason: a role whose only candidates are
-// $0-price discovered models never wins one, and RecommendConfig's provider
-// statuses carry the flat-rate exclusion reason.
-func TestRecommendConfig_ZeroPriceModelNeverWinsSurfacesFlatRateReason(t *testing.T) {
+// TestRecommendConfig_ZeroPriceModelWithSignalCanWin supersedes the
+// pre-Phase-3 test of the same fixture (renamed from
+// TestRecommendConfig_ZeroPriceModelNeverWinsSurfacesFlatRateReason): the
+// MODIFIED multi-provider-catalog Requirement explicitly reverses the old
+// "any $0-price model is unconditionally excluded" rule. A $0-price model
+// carrying a benchmark signal is now admitted as a candidate and eligible to
+// win, and its provider is Ranked=true with no exclusion reason (design D-E;
+// spec Scenario "A flat-rate model with measured usage is rankable, not
+// excluded" — benchmark data is the same class of "other ranking signal" the
+// scenario names).
+func TestRecommendConfig_ZeroPriceModelWithSignalCanWin(t *testing.T) {
 	zeroPriceModel := mkProviderModel("openai", "OpenAI", "openai/gpt-5.6", float64Ptr(80), 0)
 	role := profile.Role{ID: "r", Criticidad: "ALTA", Weights: map[string]float64{profile.MetricIntelligence: 1.0}}
 
 	best := findBestModel([]EnrichedModel{zeroPriceModel}, role, map[string]int{}, map[string]string{}, nil)
-	if best != nil {
-		t.Fatalf("a $0-price model must never win, got %+v", best)
+	if best == nil || best.model.OCID != "openai/gpt-5.6" {
+		t.Fatalf("expected the $0-price model with a benchmark signal to win, got %+v", best)
 	}
 
 	statuses := discoveredProviderStatuses([]EnrichedModel{zeroPriceModel})
 	if len(statuses) != 1 {
 		t.Fatalf("expected 1 provider status, got %d: %+v", len(statuses), statuses)
 	}
-	if statuses[0].Ranked {
-		t.Errorf("provider with only $0-price models must be Ranked=false")
+	if !statuses[0].Ranked {
+		t.Errorf("provider with a rankable $0-price model must be Ranked=true")
 	}
-	if statuses[0].ExcludedReason != flatRateReason {
-		t.Errorf("ExcludedReason = %q, want %q", statuses[0].ExcludedReason, flatRateReason)
+	if statuses[0].ExcludedReason != "" {
+		t.Errorf("ExcludedReason = %q, want empty — the model is rankable, not excluded", statuses[0].ExcludedReason)
+	}
+}
+
+// TestCollectCandidates_ExcludedWithNoSignalAtAll locks in
+// multi-provider-catalog spec's ADDED scenario "A flat-rate model with no
+// signal at all is still excluded, distinguishably" (task 3.14): a $0-price
+// model absent from stats, whose provider has no other measured models and
+// no benchmark data, is excluded — the admission gate change does not admit
+// a candidate the engine has nothing to rank it by.
+func TestCollectCandidates_ExcludedWithNoSignalAtAll(t *testing.T) {
+	role := profile.Role{ID: "r", Weights: map[string]float64{profile.MetricIntelligence: 1.0}}
+	noSignal := EnrichedModel{
+		OCID:       "no-signal-model",
+		OCName:     "no-signal-model",
+		Pricing:    &Money{Prompt: 0, Completion: 0},
+		Benchmarks: ModelBenchmarks{}, // no benchmark data at all
+	}
+
+	candidates := collectCandidates([]EnrichedModel{noSignal}, role, map[string]int{}, 2, map[string]string{}, nil)
+	if len(candidates) != 0 {
+		t.Fatalf("candidates = %+v, want the signal-less $0-price model excluded", candidates)
+	}
+}
+
+// TestDiscoveredProviderStatuses_NoSignalReasonDistinguishableFromOthers
+// locks in the "distinguishable reason" half of the same requirement: a
+// provider whose only $0-price model has no signal at all gets a reason
+// distinct from BOTH the retired flatRateReason text and the generic
+// noPricingReason (task 3.15).
+func TestDiscoveredProviderStatuses_NoSignalReasonDistinguishableFromOthers(t *testing.T) {
+	noSignal := mkProviderModel("openai", "OpenAI", "openai/gpt-5.6", nil, 0)
+	noSignal.Benchmarks = ModelBenchmarks{}
+
+	statuses := discoveredProviderStatuses([]EnrichedModel{noSignal})
+	if len(statuses) != 1 {
+		t.Fatalf("expected 1 provider status, got %d: %+v", len(statuses), statuses)
+	}
+	if statuses[0].Ranked {
+		t.Errorf("provider with only a signal-less $0-price model must be Ranked=false")
+	}
+	if statuses[0].ExcludedReason == "" || statuses[0].ExcludedReason == flatRateReason || statuses[0].ExcludedReason == noPricingReason {
+		t.Errorf("ExcludedReason = %q, want a reason distinct from both flatRateReason (%q) and noPricingReason (%q)", statuses[0].ExcludedReason, flatRateReason, noPricingReason)
 	}
 }
 
@@ -786,8 +1060,11 @@ func TestDiscoveredProviderStatuses_FlatRateProviderCarriesRepresentativeReferen
 		t.Fatalf("expected 1 provider status, got %d: %+v", len(statuses), statuses)
 	}
 	st := statuses[0]
-	if st.ExcludedReason != flatRateReason {
-		t.Fatalf("ExcludedReason = %q, want %q", st.ExcludedReason, flatRateReason)
+	// Neither fixture carries a benchmark or measured-usage signal (design
+	// D-E), so both are genuinely signal-less and stay excluded — via the
+	// NEW distinguishable reason, not the retired flatRateReason (task 3.15).
+	if st.ExcludedReason == "" || st.ExcludedReason == flatRateReason {
+		t.Fatalf("ExcludedReason = %q, want the new no-signal reason, not empty or the retired flatRateReason (%q)", st.ExcludedReason, flatRateReason)
 	}
 	if st.ReferenceInputPerM == nil || st.ReferenceOutputPerM == nil {
 		t.Fatalf("ReferenceInputPerM/OutputPerM = %v/%v, want both set", st.ReferenceInputPerM, st.ReferenceOutputPerM)
@@ -1034,8 +1311,10 @@ func TestFindBestModel_QuotaCurrencyRanksHighQuotaAboveLowQuotaWinner(t *testing
 		Plan:      "test",
 		CuratedAt: "2026-01-01",
 		Models: map[string]plans.ModelPlan{
-			"cand-p": {Shape: plans.Shape{Input: 1}, TierUSD: 110 * 3.00 / 200000},
-			"cand-c": {Shape: plans.Shape{Input: 1}, TierUSD: 45300 * 0.15 / 200000},
+			// Keyed by executable ref (design D-D) — mkModel candidates
+			// default to the "opencode-go/" provider via usageKey.
+			"opencode-go/cand-p": {Shape: plans.Shape{Input: 1}, TierUSD: 110 * 3.00 / 200000},
+			"opencode-go/cand-c": {Shape: plans.Shape{Input: 1}, TierUSD: 45300 * 0.15 / 200000},
 		},
 	}
 	p := mkModel("cand-p", float64Ptr(80), nil, nil, 3.00, 200000)
@@ -1261,7 +1540,10 @@ func TestBuildReason_QuotaTabulatedContainsCuratedDate(t *testing.T) {
 // TestBuildReason_QuotaFallbackOmitsCuratedDate locks in
 // plan-quota-derivation's Staleness Surfacing requirement: a price-fallback
 // winner's reason omits the curation date and any curated/measured quota
-// claim entirely.
+// claim entirely. The "quota not published" wording (task 3.10/3.11) is the
+// ADDED Requirement's exact phrase, in Spanish matching this function's
+// existing user-facing text — superseding this branch's pre-Phase-3
+// "sin datos de cuota" text.
 func TestBuildReason_QuotaFallbackOmitsCuratedDate(t *testing.T) {
 	role := profile.Role{
 		ID:          "r",
@@ -1277,11 +1559,72 @@ func TestBuildReason_QuotaFallbackOmitsCuratedDate(t *testing.T) {
 	if strings.Contains(got, "2026-08-01") {
 		t.Errorf("buildReason() = %q, must NOT contain a curation date for a fallback winner", got)
 	}
-	if !strings.Contains(got, "sin datos de cuota") {
-		t.Errorf("buildReason() = %q, want it to explicitly mark the fallback (no quota data)", got)
+	if !strings.Contains(got, "cuota no publicada") {
+		t.Errorf("buildReason() = %q, want it to state \"cuota no publicada\" (quota not published)", got)
+	}
+	if strings.Contains(got, "req/5h") {
+		t.Errorf("buildReason() = %q, must NOT show a projected request count (plan-quota-currency spec, ADDED Requirement: Quota Not Published State)", got)
 	}
 	if strings.Contains(got, "medido") {
 		t.Errorf("buildReason() = %q, must NOT use \"medido\" wording", got)
+	}
+}
+
+// TestBuildReason_MeasuredFreshnessNotCuratedAt locks in design D-F's
+// correction: a measured/averaged-shape winner's freshness claim cites the
+// measurement window, never plansTable.CuratedAt — attributing a measured
+// shape to a curation date is the "wrong number carrying a freshness claim"
+// the proposal rejects (task 3.12/3.13).
+func TestBuildReason_MeasuredFreshnessNotCuratedAt(t *testing.T) {
+	role := profile.Role{
+		ID:          "r",
+		Description: "role desc",
+		Weights:     map[string]float64{profile.MetricIntelligence: 1.0},
+		Selection:   &profile.Selection{Objective: profile.ObjectiveValue, Currency: profile.CurrencyQuota},
+	}
+	plansTable := &plans.Table{Plan: "test", CuratedAt: "2026-08-01", Models: map[string]plans.ModelPlan{}}
+	m := mkModel("model-a", float64Ptr(80), nil, nil, 3.0, 200000)
+	m.MeasuredShapeSource = ShapeMeasured.String()
+	best := &scoredModel{model: m, qraw: 80, price: 3.0, quota: 7.27, hasQuota: true, reqPer5H: 110}
+
+	got := buildReason(role, best, plansTable)
+	if strings.Contains(got, "2026-08-01") {
+		t.Errorf("buildReason() = %q, must NOT cite plansTable.CuratedAt for a measured-shape winner", got)
+	}
+	if !strings.Contains(got, "110 req/5h") {
+		t.Errorf("buildReason() = %q, want it to still contain the requests_per_5h quota", got)
+	}
+	if !strings.Contains(got, "medid") {
+		t.Errorf("buildReason() = %q, want it to state the shape was measured", got)
+	}
+}
+
+// TestBuildReason_ProviderAverageFreshnessLabelledEstimate triangulates
+// TestBuildReason_MeasuredFreshnessNotCuratedAt with the OTHER ShapeSource
+// (design D-F's table): a provider-averaged shape must never be presented
+// as measured — its reason text says "estimado" and never "medido", and
+// still never cites plansTable.CuratedAt.
+func TestBuildReason_ProviderAverageFreshnessLabelledEstimate(t *testing.T) {
+	role := profile.Role{
+		ID:          "r",
+		Description: "role desc",
+		Weights:     map[string]float64{profile.MetricIntelligence: 1.0},
+		Selection:   &profile.Selection{Objective: profile.ObjectiveValue, Currency: profile.CurrencyQuota},
+	}
+	plansTable := &plans.Table{Plan: "test", CuratedAt: "2026-08-01", Models: map[string]plans.ModelPlan{}}
+	m := mkModel("model-a", float64Ptr(80), nil, nil, 3.0, 200000)
+	m.MeasuredShapeSource = ShapeProviderAverage.String()
+	best := &scoredModel{model: m, qraw: 80, price: 3.0, quota: 7.27, hasQuota: true, reqPer5H: 110}
+
+	got := buildReason(role, best, plansTable)
+	if strings.Contains(got, "2026-08-01") {
+		t.Errorf("buildReason() = %q, must NOT cite plansTable.CuratedAt for a provider-averaged winner", got)
+	}
+	if !strings.Contains(got, "estimad") {
+		t.Errorf("buildReason() = %q, want it to state the shape is an estimate", got)
+	}
+	if strings.Contains(got, "medid") {
+		t.Errorf("buildReason() = %q, must NOT present a provider average as measured", got)
 	}
 }
 
@@ -1321,11 +1664,13 @@ func TestResolveQuotaDenominators_SaturationCapAndHeadroom(t *testing.T) {
 			// TierUSD == requestsPer5h*5 reproduces the exact
 			// requestsPer5h value the old static-int table stored (task
 			// 2.1's schema is now price-derived, same scenario intent).
+			// Keyed by executable ref (design D-D) — mkModel candidates
+			// default to the "opencode-go/" provider via usageKey.
 			plansTable := &plans.Table{
 				Plan:      "test",
 				CuratedAt: "2026-01-01",
 				Models: map[string]plans.ModelPlan{
-					ocID: {Shape: plans.Shape{Input: 200000}, TierUSD: float64(tt.requestsPer5h) * 5},
+					"opencode-go/" + ocID: {Shape: plans.Shape{Input: 200000}, TierUSD: float64(tt.requestsPer5h) * 5},
 				},
 			}
 			model := mkModel(ocID, float64Ptr(70), nil, nil, 5.0, 200000)
@@ -1353,11 +1698,13 @@ func TestResolveQuotaDenominators_UntabulatedFallback(t *testing.T) {
 	// Shape{Input: 1000000} against the model's price 1.0 makes
 	// cost_per_request == 1000000*1.0/1e6 == 1.0 exactly, so TierUSD == 500
 	// reproduces the old table's exact "tabulated-model": 100 value.
+	// Keyed by executable ref (design D-D) — mkModel candidates default to
+	// the "opencode-go/" provider via usageKey.
 	plansTable := &plans.Table{
 		Plan:      "test",
 		CuratedAt: "2026-01-01",
 		Models: map[string]plans.ModelPlan{
-			"tabulated-model": {Shape: plans.Shape{Input: 1000000}, TierUSD: 500},
+			"opencode-go/tabulated-model": {Shape: plans.Shape{Input: 1000000}, TierUSD: 500},
 		},
 	}
 
@@ -1530,6 +1877,31 @@ func TestGentleAIPreset_SingleWeightBypassesNormalization(t *testing.T) {
 	computeNormalized(role, candidates)
 	if candidates[0].qnorm != 0 {
 		t.Errorf("qnorm = %v, want 0 (normalization never engages for single-weight roles)", candidates[0].qnorm)
+	}
+}
+
+// TestCrossClassWinner_QualityOnlyTiebreak locks in design D-E: class
+// winners rank within class using the unchanged comparators, then the
+// overall winner is picked by comparing ONLY the class winners on qraw — the
+// one commensurable axis across a token-burn ratio and a dollar-price ratio.
+// A naive single sort across all candidates' ratios would pick the
+// pricedBridge candidate here (ratio 1000 vs 90); the cross-class algorithm
+// must pick the flatRate candidate instead (qraw 90 vs 10), proving the two
+// algorithms genuinely diverge (task 3.8/3.9).
+func TestCrossClassWinner_QualityOnlyTiebreak(t *testing.T) {
+	role := profile.Role{ID: "r", Weights: map[string]float64{profile.MetricIntelligence: 1.0}}
+
+	cheapPriced := mkModel("cheap-priced", float64Ptr(10), nil, nil, 0.01, 200000) // ratio 10/0.01 = 1000
+	burn := 50.0
+	flatRate := mkModel("flat-rate", float64Ptr(90), nil, nil, 0, 200000) // ratio 90/1.0 = 90 (sole flatRate candidate, minBurn=burn itself)
+	flatRate.MeasuredBurnPerRequest = &burn
+
+	top := findTopModels([]EnrichedModel{cheapPriced, flatRate}, role, map[string]int{}, map[string]string{}, nil)
+	if len(top) != 2 {
+		t.Fatalf("top = %+v, want 2 candidates", top)
+	}
+	if top[0].model.OCID != "flat-rate" {
+		t.Fatalf("winner = %s, want flat-rate (qraw 90 beats cheap-priced's qraw 10 in the cross-class comparison, despite cheap-priced's much higher within-class ratio)", top[0].model.OCID)
 	}
 }
 

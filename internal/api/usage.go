@@ -229,6 +229,17 @@ func (s ShapeSource) String() string {
 // UsageIndex is measured consumption keyed by executable model reference.
 type UsageIndex map[string]ModelUsage
 
+// newUsageIndex builds a UsageIndex from a UsageReader's raw result, keyed
+// by each entry's own Ref (design's data flow: usage feeds
+// plans.Table.WithMeasuredShapes through the executable ref key space).
+func newUsageIndex(usage []ModelUsage) UsageIndex {
+	ix := make(UsageIndex, len(usage))
+	for _, u := range usage {
+		ix[u.Ref] = u
+	}
+	return ix
+}
+
 // Shape resolves the per-request token pattern for ref through the cold-start
 // fallback chain: an exact measurement first, then the mean shape of that
 // provider's other measured models, and finally no shape at all. It never

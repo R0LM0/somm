@@ -134,6 +134,22 @@ type EnrichedModel struct {
 	// above).
 	ReferenceInputPerM  *float64 `json:"referenceInputPerM,omitempty"`
 	ReferenceOutputPerM *float64 `json:"referenceOutputPerM,omitempty"`
+
+	// MeasuredBurnPerRequest/MeasuredShapeSource carry this model's resolved
+	// measured-usage signal (measured-usage-shape spec; design D-E/D-F),
+	// attached once per RecommendConfig call so the ranking/reason code below
+	// never needs to thread a UsageIndex through collectCandidates/
+	// findTopModels/buildReason — mirrors ReferenceInputPerM/OutputPerM's
+	// established pattern of attaching externally-resolved per-model data
+	// onto EnrichedModel before ranking. MeasuredBurnPerRequest is nil unless
+	// this exact ref was measured (never a provider average — burn is this
+	// model's own measurement or nothing, matching UsageIndex.BurnPerRequest's
+	// own documented policy). MeasuredShapeSource is "" (unresolved),
+	// "measured", or "provider-average" (ShapeSource.String()). Both
+	// omitempty so output stays byte-identical when usage reading is
+	// disabled/unavailable (design Migration/Rollout).
+	MeasuredBurnPerRequest *float64 `json:"measuredBurnPerRequest,omitempty"`
+	MeasuredShapeSource    string   `json:"measuredShapeSource,omitempty"`
 }
 
 func executableModelRef(m EnrichedModel) string {
