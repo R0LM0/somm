@@ -140,6 +140,13 @@ existing `usage.go`, per the task text's explicit file reference.
 
 ## Phase 2a: Measured Shape → Plans Derivation (PR 2a)
 
+Carried in from PR 1b by maintainer decision on 2026-08-30 (design D-H): the measurement window
+becomes configurable instead of a hardcoded 30. Folded in here rather than given its own runtime
+attempt, because a single environment-variable read does not warrant a full acquire/verify/settle
+cycle of its own.
+
+- [ ] 2a.0a [RED] `internal/api/usage_reader_test.go`: `TestStatsWindowDays` — unset env yields the 30-day default; a valid positive integer overrides it; zero, negative and non-numeric values fall back to the default without failing the run (design D-H).
+- [ ] 2a.0b [GREEN] `internal/api/usage.go`: replace the fixed `--days` constant with a resolver reading `SOMM_USAGE_DAYS`, defaulting to 30. Keep the model cap a fixed constant — it bounds a cold-start average, not a user preference. `buildStatsArgv` keeps emitting fixed literals; only the day count is resolved (threat matrix: argument composition).
 - [ ] 2a.1 [RED] `internal/profile/plans/plans_test.go`: `TestParseTable_ReducedSchema` — parses the per-plan `tier_usd`, `cache_read_ratio`, `multipliers: {ocid: n}` shape (plan-quota-currency spec, MODIFIED Requirement: Embedded Quota Table).
 - [ ] 2a.2 [GREEN] `internal/profile/plans/plans.go`: restructure `Table` — add plan-level `TierUSD`, `CacheReadRatio`, `Multipliers map[string]float64` yaml-tagged fields; `Models map[string]ModelPlan` (`plans.go:50-54`) becomes derived-only, no longer YAML-populated; update `parseTable` validation.
 - [ ] 2a.3 [RED] `TestWithMeasuredShapes` — given measured shapes keyed by executable ref, returns a **new** `Table` whose `Models` has one `ModelPlan` per input ref: `Shape`=measured, `CacheReadRatio`/`TierUSD` from plan defaults, `Multiplier`=`Multipliers[ref]` or 1 (design D-D).

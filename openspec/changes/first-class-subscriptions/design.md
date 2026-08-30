@@ -243,6 +243,26 @@ New subprocess boundary → applicable. Rows follow this repo's established subp
 No data migration. `SOMM_USAGE=off` and `SOMM_INVENTORY=off` restore curated-shape derivation and
 the `go|zen` scalar respectively. Each slice reverts independently; slice 1 adds files only.
 
+## D-H — The measurement window is user-configurable, defaulting to 30 days
+
+*Added 2026-08-30, after PR 1b, by maintainer decision. Every earlier artifact wrote the command
+as `opencode stats --models N --days N` and never fixed `N`; PR 1b introduced 30 and 200 as named
+constants, and verification correctly flagged that as a product decision taken in code.*
+
+The window is not an implementation detail. It decides which version of the user's own behaviour
+the measured shape represents. A long window is a stable average but lags a genuine change in how
+someone works; a short one tracks current behaviour but yields a noisy shape for any model with
+few messages in the period — and that shape feeds the remaining-requests estimate directly.
+
+No single value is correct for every user, so somm does not assert one. The window is read from
+the environment and defaults to 30 days. The model cap stays a fixed constant: it bounds a cold-
+start provider average rather than expressing a preference about the user's own history.
+
+Rejected: hardcoding 30 (imposes an assumption about how the user works, which is the same class
+of error as the curated shape table this change exists to remove) and a profile-YAML field
+(the window governs a host-local measurement, not a role's ranking policy, so it does not belong
+in the profile schema).
+
 ## Open Questions
 
 - [ ] **Cross-class precedence is the weakest point in this design.** Comparing class winners on
