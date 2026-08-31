@@ -74,22 +74,76 @@ func TestTierCurrency(t *testing.T) {
 	tests := []struct {
 		name    string
 		tier    string
+		known   []string
 		want    string
 		wantErr bool
 	}{
-		{"empty tier defaults to usd", "", CurrencyUSD, false},
-		{"go tier resolves to quota", "go", CurrencyQuota, false},
-		{"zen tier resolves to quota", "zen", CurrencyQuota, false},
-		{"unrecognized tier errors", "bogus", "", true},
+		{"empty tier defaults to usd", "", nil, CurrencyUSD, false},
+		{"go tier resolves to quota", "go", nil, CurrencyQuota, false},
+		{"zen tier resolves to quota", "zen", nil, CurrencyQuota, false},
+		{"unrecognized tier errors", "bogus", nil, "", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := TierCurrency(tt.tier)
+			got, err := TierCurrency(tt.tier, tt.known)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("TierCurrency(%q) error = %v, wantErr %v", tt.tier, err, tt.wantErr)
 			}
 			if !tt.wantErr && got != tt.want {
 				t.Errorf("TierCurrency(%q) = %q, want %q", tt.tier, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestTierCurrency_MultiValueNoFatalError(t *testing.T) {
+	t.Setenv("SOMM_OC_TIER", "opencode-go,openai")
+
+	got, err := TierCurrency(os.Getenv("SOMM_OC_TIER"), []string{"opencode-go", "openai"})
+	if err != nil {
+		t.Fatalf("TierCurrency(%q) returned an unexpected error: %v", os.Getenv("SOMM_OC_TIER"), err)
+	}
+	if got != CurrencyQuota {
+		t.Fatalf("TierCurrency(%q) = %q, want %q", os.Getenv("SOMM_OC_TIER"), got, CurrencyQuota)
+	}
+
+	got, err = TierCurrency("go, KIMI-FOR-CODING", []string{"opencode-go", "kimi-for-coding"})
+	if err != nil {
+		t.Fatalf("TierCurrency with a legacy and discovered identifier returned an unexpected error: %v", err)
+	}
+	if got != CurrencyQuota {
+		t.Fatalf("TierCurrency with a legacy and discovered identifier = %q, want %q", got, CurrencyQuota)
+	}
+}
+
+func TestTierCurrency_RejectsUnknownIdentifierWithAvailableInventory(t *testing.T) {
+	if _, err := TierCurrency("openai,not-configured", []string{"openai"}); err == nil {
+		t.Fatal("TierCurrency accepted an identifier absent from the discovered inventory")
+	}
+}
+
+func TestTierCurrency_UnavailableInventoryFallsBackToScalarGate(t *testing.T) {
+	tests := []struct {
+		name    string
+		tier    string
+		want    string
+		wantErr bool
+	}{
+		{name: "empty tier remains usd", tier: "", want: CurrencyUSD},
+		{name: "go remains quota", tier: "go", want: CurrencyQuota},
+		{name: "zen remains quota", tier: "zen", want: CurrencyQuota},
+		{name: "discovered provider is rejected without inventory", tier: "openai", wantErr: true},
+		{name: "multi-value discovered tier is rejected without inventory", tier: "opencode-go,openai", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := TierCurrency(tt.tier, nil)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("TierCurrency(%q) error = %v, wantErr %v", tt.tier, err, tt.wantErr)
+			}
+			if !tt.wantErr && got != tt.want {
+				t.Fatalf("TierCurrency(%q) = %q, want %q", tt.tier, got, tt.want)
 			}
 		})
 	}

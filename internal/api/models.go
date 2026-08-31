@@ -207,6 +207,10 @@ type Client struct {
 	// nil means the default execUsageReader (production behavior); tests
 	// inject a fake or a no-op, mirroring Discoverer above.
 	UsageReader UsageReader
+	// InventoryReader reports credentials configured in the local `opencode`
+	// CLI. nil means the default cached subprocess reader; tests inject a fake
+	// or a no-op, mirroring Discoverer and UsageReader above.
+	InventoryReader SubscriptionInventory
 
 	httpCacheMu sync.Mutex
 	httpCache   *httpModelCache

@@ -105,7 +105,7 @@ func printUsage() {
 	fmt.Println("  OPENCODE_API_KEY              OpenCode Go/Zen subscription key (optional — local opencode CLI discovery covers OC Go/Zen automatically when available)")
 	fmt.Println("  OPENROUTER_API_KEY            OpenRouter API key (optional)")
 	fmt.Println("  SOMM_PROFILE                  Path to role profile YAML file")
-	fmt.Println("  SOMM_OC_TIER                  OpenCode tier (go|zen); sets default selection.currency=quota")
+	fmt.Println("  SOMM_OC_TIER                  Comma-separated OpenCode subscription identifiers (legacy go|zen or discovered providers); sets default selection.currency=quota")
 	fmt.Println("  SOMM_DISCOVERY                Set to 'off' to disable local opencode CLI discovery (rollback path)")
 	fmt.Println("  SOMM_OC_DISCOVERY_REFRESH     Set to '1' to force a live refresh on each opencode CLI discovery call")
 	fmt.Println()
@@ -250,12 +250,21 @@ func run() error {
 	// automatically when the local CLI is authenticated (see internal/api's
 	// mergeDiscovered).
 
-	// The OpenCode tier captured once by the setup wizard and persisted as
-	// SOMM_OC_TIER refines the default selection currency of any role that
-	// does not set selection.currency explicitly. An unrecognized value is
-	// a fatal error — never a silent fallback to usd (design Decision 5).
+	client := api.NewClient(nil, ocKey, orKey)
+
+	// The OpenCode subscription set captured by the setup wizard and persisted
+	// as SOMM_OC_TIER refines the default selection currency of any role that
+	// does not set selection.currency explicitly. When live inventory is
+	// unavailable, TierCurrency retains the legacy go/zen validation gate.
 	tier := os.Getenv("SOMM_OC_TIER")
-	if _, err := profile.TierCurrency(tier); err != nil {
+	var knownSubscriptions []string
+	if subscriptions, err := client.ListSubscriptions(context.Background()); err == nil && len(subscriptions) > 0 {
+		knownSubscriptions = make([]string, 0, len(subscriptions))
+		for _, subscription := range subscriptions {
+			knownSubscriptions = append(knownSubscriptions, subscription.ProviderID)
+		}
+	}
+	if _, err := profile.TierCurrency(tier, knownSubscriptions); err != nil {
 		return fmt.Errorf("SOMM_OC_TIER: %w", err)
 	}
 
@@ -263,12 +272,10 @@ func run() error {
 	// order that is malformed or fails validation is a fatal error — no
 	// silent fallback to the embedded default (role-profiles "Fail-Loud
 	// Validation").
-	prof, err := profile.ResolveWithTier(profilePath, tier)
+	prof, err := profile.ResolveWithTier(profilePath, tier, knownSubscriptions)
 	if err != nil {
 		return fmt.Errorf("resolving profile: %w", err)
 	}
-
-	client := api.NewClient(nil, ocKey, orKey)
 
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "somm",
@@ -324,9 +331,8 @@ func listModelsSchema() map[string]any {
 		"properties": map[string]any{
 			"subscription": map[string]any{
 				"type":        "string",
-				"enum":        []string{"go", "zen", "both"},
 				"default":     "both",
-				"description": "Which OpenCode subscription catalog(s) to query: go (paid), zen (free), or both. Local CLI discovery also reports configured providers such as OpenAI and Kimi For Coding.",
+				"description": "Which OpenCode subscription catalog(s) to query: go (paid), zen (free), both, or a provider identifier discovered from the local provider inventory, such as openai or kimi-for-coding.",
 			},
 			"enrich": map[string]any{
 				"type":        "boolean",
@@ -341,13 +347,13 @@ func registerListModels(server *mcp.Server, client *api.Client) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:  "list_available_models",
 		Title: "List Available Models",
-		Description: `Discover all locally configured OpenCode providers and fetch the requested Go/Zen catalogs,
+		Description: `Discover all locally configured OpenCode providers and fetch the requested Go/Zen or provider-specific catalogs,
 cross-referenced with OpenRouter benchmarks when available. OpenRouter is enrichment only, not an executable provider.
 
 Returns for each model:
 - ID, name, provider
 - Executable model reference as provider/model when available
-- Which subscription(s) it belongs to (go, zen, or both)
+- Which subscription(s) it belongs to (go, zen, both, or discovered provider identifiers)
 - Pricing per 1M tokens (input/output) — from OpenRouter
 - Context length (max tokens)
 - Benchmarks: intelligence_index, coding_index, agentic_index (Artificial Analysis)
@@ -397,13 +403,25 @@ func buildModelSummary(models []api.EnrichedModel) map[string]any {
 		}
 	}
 
+	bySubscription := map[string]int{
+		"go":   countBySubscription(models, "go"),
+		"zen":  countBySubscription(models, "zen"),
+		"both": countBySubscription(models, "both"),
+	}
+	for _, m := range models {
+		for _, subscription := range []string{m.ProviderID, m.Subscription} {
+			if subscription == "" {
+				continue
+			}
+			if _, legacy := bySubscription[subscription]; !legacy {
+				bySubscription[subscription] = countBySubscription(models, subscription)
+			}
+		}
+	}
+
 	return map[string]any{
-		"total": len(models),
-		"bySubscription": map[string]int{
-			"go":   countBySubscription(models, "go"),
-			"zen":  countBySubscription(models, "zen"),
-			"both": countBySubscription(models, "both"),
-		},
+		"total":             len(models),
+		"bySubscription":    bySubscription,
 		"withBenchmarks":    withBenchmarks,
 		"withoutBenchmarks": withoutBenchmarks,
 		"reasoning": map[string]int{
@@ -429,6 +447,10 @@ func countBySubscription(models []api.EnrichedModel, sub string) int {
 			}
 		case "both":
 			if m.Subscription == "both" {
+				count++
+			}
+		default:
+			if m.ProviderID == sub || m.Subscription == sub {
 				count++
 			}
 		}

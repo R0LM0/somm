@@ -254,6 +254,33 @@ func TestSaveEnvFile_RoundTripsAllThreeKeys(t *testing.T) {
 	}
 }
 
+func TestSaveEnvFile_PersistsDiscoveredSetNotScalar(t *testing.T) {
+	tmp := t.TempDir()
+	envPath := filepath.Join(tmp, ".env")
+	ids := []string{"opencode-go", "openai", "kimi-for-coding", "github-copilot"}
+	keys := map[string]string{
+		"SOMM_OC_TIER": joinSubscriptionIDs(ids),
+	}
+
+	if err := saveEnvFile(envPath, keys); err != nil {
+		t.Fatalf("saveEnvFile error: %v", err)
+	}
+	data, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatalf("reading .env: %v", err)
+	}
+	if got := string(data); got != "SOMM_OC_TIER=opencode-go,openai,kimi-for-coding,github-copilot\n" {
+		t.Fatalf(".env = %q, want the complete discovered set", got)
+	}
+}
+
+func TestJoinSubscriptionIDs(t *testing.T) {
+	ids := []string{"opencode-go", "openai", "kimi-for-coding", "github-copilot"}
+	if got := joinSubscriptionIDs(ids); got != "opencode-go,openai,kimi-for-coding,github-copilot" {
+		t.Fatalf("joinSubscriptionIDs() = %q, want comma-separated provider identifiers", got)
+	}
+}
+
 // TestExistingTier_IndependentOfKeyPresence is the regression guard for the
 // upgrade-path gap tasks.md 5.7 scoped: an existing install with API keys
 // already persisted (isAlreadyConfigured == true) has NO SOMM_OC_TIER yet
@@ -545,7 +572,7 @@ func TestForceFlagParsing(t *testing.T) {
 	force := false
 	fs := flag.NewFlagSet("test", flag.ContinueOnError)
 	fs.BoolVar(&force, "force", false, "test")
-	
+
 	// Parse with --force
 	if err := fs.Parse([]string{"--force"}); err != nil {
 		t.Fatalf("parsing --force: %v", err)
@@ -563,4 +590,3 @@ func TestForceFlagParsing(t *testing.T) {
 		t.Error("expected force=false when not specified")
 	}
 }
-

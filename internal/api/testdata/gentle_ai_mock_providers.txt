@@ -1,0 +1,5 @@
+OpenAI (oauth)
+Kimi For Coding (api)
+OpenCode Go (api)
+GitHub Copilot (oauth)
+4 credentials

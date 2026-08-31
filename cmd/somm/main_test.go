@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/R0LM0/somm/v2/internal/api"
 )
 
 // TestServerInitialize starts the built server binary, sends an MCP initialize
@@ -327,5 +329,53 @@ func TestListModelsSchemaDocumentsDefaults(t *testing.T) {
 	}
 	if properties["enrich"].(map[string]any)["default"] != true {
 		t.Error("enrich schema must default to true")
+	}
+}
+
+func TestListModelsSchema_AcceptsDiscoveredIdentifier(t *testing.T) {
+	schema := listModelsSchema()
+	properties := schema["properties"].(map[string]any)
+	subscription := properties["subscription"].(map[string]any)
+
+	if subscription["type"] != "string" {
+		t.Fatalf("subscription schema type = %v, want string", subscription["type"])
+	}
+	if _, hasEnum := subscription["enum"]; hasEnum {
+		t.Fatal("subscription schema must not reject discovered identifiers with a static enum")
+	}
+	description, ok := subscription["description"].(string)
+	if !ok || !strings.Contains(strings.ToLower(description), "discovered") {
+		t.Fatalf("subscription schema description = %q, want discovered identifiers documented", description)
+	}
+}
+
+func TestBuildModelSummary_BySubscriptionSupersetKeys(t *testing.T) {
+	models := []api.EnrichedModel{
+		{Subscription: "go"},
+		{Subscription: "zen"},
+		{Subscription: "both"},
+		{ProviderID: "openai"},
+		{ProviderID: "kimi-for-coding"},
+		{Subscription: "anthropic"},
+	}
+
+	summary := buildModelSummary(models)
+	bySubscription, ok := summary["bySubscription"].(map[string]int)
+	if !ok {
+		t.Fatalf("bySubscription has type %T, want map[string]int", summary["bySubscription"])
+	}
+
+	want := map[string]int{
+		"go":              2,
+		"zen":             2,
+		"both":            1,
+		"openai":          1,
+		"kimi-for-coding": 1,
+		"anthropic":       1,
+	}
+	for key, count := range want {
+		if got := bySubscription[key]; got != count {
+			t.Errorf("bySubscription[%q] = %d, want %d", key, got, count)
+		}
 	}
 }

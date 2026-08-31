@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -13,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/R0LM0/somm/v2/internal/api"
 	tea "github.com/charmbracelet/bubbletea"
 )
 
@@ -108,22 +110,54 @@ func runSetup() {
 	skipTierScreen := presetTier != "" && !force
 
 	m := newModel(modelInit{
-		configPath:        configPath,
-		config:            config,
-		binaryPath:        binaryPath,
-		envPath:           envPath,
-		alreadyConfigured: alreadyConfigured && !force,
-		updateAvailable:   updateAvailable,
-		latestVersion:     latestVersion,
-		currentVersion:    version,
-		presetTier:        presetTier,
-		skipTierScreen:    skipTierScreen,
+		configPath:              configPath,
+		config:                  config,
+		binaryPath:              binaryPath,
+		envPath:                 envPath,
+		alreadyConfigured:       alreadyConfigured && !force,
+		updateAvailable:         updateAvailable,
+		latestVersion:           latestVersion,
+		currentVersion:          version,
+		presetTier:              presetTier,
+		skipTierScreen:          skipTierScreen,
+		discoverSubscriptionsFn: discoverSubscriptions,
 	})
 
 	if _, err := tea.NewProgram(m).Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "✗ Error en la TUI: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+// discoverSubscriptions obtains the current provider identifiers from the
+// local CLI. The wizard treats any error or empty result as a signal to use
+// the legacy go/zen prompt, preserving setup for hosts without opencode.
+func discoverSubscriptions() ([]string, error) {
+	subscriptions, err := api.NewClient(nil, "", "").ListSubscriptions(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(subscriptions))
+	seen := make(map[string]struct{}, len(subscriptions))
+	for _, subscription := range subscriptions {
+		id := strings.TrimSpace(subscription.ProviderID)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return nil, errors.New("subscription inventory returned no providers")
+	}
+	return ids, nil
+}
+
+func joinSubscriptionIDs(ids []string) string {
+	return strings.Join(ids, ",")
 }
 
 // resolveBinaryAndEnv returns the resolved binary path and the .env path next

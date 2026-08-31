@@ -86,27 +86,39 @@ OpenRouter-derived price in the merged entry.
 ### Requirement: Zero-Price Discovered Models Are Excluded With a Distinguishable Reason
 
 A discovered model whose `cost.input == 0` and `cost.output == 0` (flat-rate,
-OAuth-subscription-gated, no per-token billing) MUST be excluded from ranking, consistent
-with the existing zero/nil-price exclusion `collectCandidates` already applies. The
-exclusion MUST be explainable: the system MUST surface an explicit reason
-("flat-rate subscription, no usage-cap ranking available") distinguishable from the
-generic reason used for models that simply lack pricing data.
+OAuth-subscription-gated, no per-token billing) MUST NOT be excluded from candidacy solely
+because of its zero per-token price. If measured usage exists for the model, or a
+provider-averaged estimate resolves via `measured-usage-shape`'s cold-start chain, it MUST be
+admitted as a candidate and ranked using that cost-efficiency or quality signal, within its own
+subscription. A quota-currency role won by such a model MUST report `plan-quota-currency`'s
+"quota not published" state rather than a projected request count. A discovered model with
+neither measured usage, a provider-averaged estimate, nor any other ranking signal (e.g.
+benchmark data) available MUST still be excluded, with a reason distinguishable from both the
+previous flat-rate reason and the generic no-pricing-data reason.
+(Previously: any `cost.input == 0 && cost.output == 0` model was unconditionally excluded from
+ranking with the reason "flat-rate subscription, no usage-cap ranking available".)
 
-#### Scenario: OAuth-gated $0 models are annotated, not silently dropped
+#### Scenario: A flat-rate model with measured usage is rankable, not excluded
 
-- GIVEN `opencode models --verbose` reports `cost.input: 0, cost.output: 0` for the
-  OpenAI oauth and GitHub Copilot oauth models
-- WHEN `list_available_models` returns the catalog
-- THEN both models MUST be present and annotated with the flat-rate exclusion reason,
-  distinguishable from any model excluded for having no pricing data at all
+- GIVEN `opencode models --verbose` reports `cost.input: 0, cost.output: 0` for
+  `openai/gpt-5.6-luna`, and `opencode stats` shows 1,641 measured messages for it
+- WHEN candidates are collected for a role it satisfies
+- THEN it MUST be included as a candidate and MUST be eligible to win the role
 
-#### Scenario: A $0-price model never wins a role, and the role reports the fallback reason
+#### Scenario: Its winning reason states "quota not published," not a fabricated count
 
-- GIVEN a role whose only constraint-filtered candidates are $0-price discovered models
-- WHEN `recommend_config` computes that role's recommendation
-- THEN the role MUST resolve through the existing "no model available" reason path
-  (weighted-scoring, Requirement: Empty Candidate Set Fallback), never selecting a
-  $0-price model as the winner
+- GIVEN `openai/gpt-5.6-luna` wins a role under `currency: quota` on OpenAI Plus (no published
+  ceiling)
+- WHEN `Reason` is built
+- THEN it MUST state "quota not published" and MUST NOT display a projected request count
+
+#### Scenario: A flat-rate model with no signal at all is still excluded, distinguishably
+
+- GIVEN a discovered `$0`-price model absent from `opencode stats` for the whole window, whose
+  provider has no other measured models and no benchmark data
+- WHEN candidates are collected
+- THEN it MUST be excluded with a reason distinguishable from both
+  "flat-rate subscription, no usage-cap ranking available" and the generic no-pricing-data reason
 
 ### Requirement: Behavior Unchanged When Discovery Is Absent
 

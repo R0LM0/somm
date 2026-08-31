@@ -250,30 +250,44 @@ cycle of its own.
 
 ## Phase 4: Subscription Inventory & Wizard (PR 4)
 
-- [ ] 4.1 [RED] `internal/api/inventory_test.go`: `TestParseProvidersOutput` — four credentials parsed with name+authKind; trailing `"4 credentials"` footer ignored, not counted as malformed (subscription-inventory spec, Requirement: Providers List Parsing).
-- [ ] 4.2 [RED] `TestParseProvidersOutput_MalformedLineDropped` — one non-matching line dropped individually; remaining entries parse.
-- [ ] 4.3 [GREEN] `internal/api/inventory.go`: implement `Subscription{ProviderID, DisplayName, AuthKind}` + `parseProvidersOutput(raw []byte) ([]Subscription, error)`.
-- [ ] 4.4 Add fixture `internal/api/testdata/gentle_ai_mock_providers.txt` — `OpenAI (oauth)`, `Kimi For Coding (api)`, `OpenCode Go (api)`, `GitHub Copilot (oauth)`, `4 credentials` footer.
-- [ ] 4.5 [RED] `TestExecInventoryReader_Caching` — repeated calls within the freshness window invoke the subprocess at most once (spec Requirement: Caching).
-- [ ] 4.6 [RED] `TestExecInventoryReader_UnavailableFallsBackToLegacyScalar` — absent/erroring/zero-credential CLI warns once, caller receives legacy `go|zen|both` behavior (spec Requirement: Non-Fatal Failure Posture).
-- [ ] 4.7 [GREEN] `internal/api/inventory.go`: implement `SubscriptionInventory` interface, `execInventoryReader` (TTL/single-flight mirroring `execDiscoverer`, `discover.go:209-283`), `noopInventoryReader{}` under `testing.Testing()`, `Client.inventoryReader()` resolver.
-- [ ] 4.8 `go test ./internal/api/... -run 'TestParseProvidersOutput|TestExecInventoryReader' -v` green.
-- [ ] 4.9 [RED] `cmd/somm/setup_test.go`: `TestSetup_TierScreenReplacedByDiscovery` — with 4 discovered providers, `somm setup` skips the blocking go/zen prompt and persists all four identifiers (setup-wizard spec, MODIFIED Requirement: Tier Capture, Scenario "Discovery replaces the blocking question").
-- [ ] 4.10 [RED] `TestSetup_DiscoveryRerunsWithoutForce` — a newly configured provider is added to `SOMM_OC_TIER` on a plain re-run, without `--force` (spec Scenario "Discovery re-runs on every setup call, without --force").
-- [ ] 4.11 [RED] `TestSetup_DiscoveryUnavailableFallsBackToLegacyPrompt` — CLI absent/zero providers shows the legacy go/zen prompt, once-only, `--force`-gated (spec Scenario "Discovery unavailable falls back to the legacy prompt, once-only").
-- [ ] 4.12 [GREEN] `cmd/somm/setup.go`: replace `existingTier`/`skipTierScreen` gating (`setup.go:104-108, 161-176`) with a subscription-inventory call; on success, skip `scrTier` and persist the discovered set every run; on failure, keep the existing once-only go/zen gate.
-- [ ] 4.13 [GREEN] `cmd/somm/tui.go`: `scrTier`/`updateTier`/`viewTier` (`tui.go:38-39, 621-656, 812-816`) stay as the fallback screen only — no removal.
-- [ ] 4.14 [RED] `TestSaveEnvFile_PersistsDiscoveredSetNotScalar` — `.env` gets `SOMM_OC_TIER=opencode-go,openai,kimi-for-coding,github-copilot` (setup-wizard spec, MODIFIED Requirement: Persistence, Scenario "Save writes the discovered subscription set, not a single scalar").
-- [ ] 4.15 [GREEN] `cmd/somm/setup.go` `saveEnvFile` (`setup.go:202-204`): join the discovered identifier slice with commas for `SOMM_OC_TIER`.
-- [ ] 4.16 `go test ./cmd/somm/... -run 'TestSetup|TestSaveEnvFile' -v` green.
+- [x] 4.1 [RED] `internal/api/inventory_test.go`: `TestParseProvidersOutput` — four credentials parsed with name+authKind; trailing `"4 credentials"` footer ignored, not counted as malformed (subscription-inventory spec, Requirement: Providers List Parsing).
+- [x] 4.2 [RED] `TestParseProvidersOutput_MalformedLineDropped` — one non-matching line dropped individually; remaining entries parse.
+- [x] 4.3 [GREEN] `internal/api/inventory.go`: implement `Subscription{ProviderID, DisplayName, AuthKind}` + `parseProvidersOutput(raw []byte) ([]Subscription, error)`.
+- [x] 4.4 Add fixture `internal/api/testdata/gentle_ai_mock_providers.txt` — `OpenAI (oauth)`, `Kimi For Coding (api)`, `OpenCode Go (api)`, `GitHub Copilot (oauth)`, `4 credentials` footer.
+- [x] 4.5 [RED] `TestExecInventoryReader_Caching` — repeated calls within the freshness window invoke the subprocess at most once (spec Requirement: Caching).
+- [x] 4.6 [RED] `TestExecInventoryReader_UnavailableFallsBackToLegacyScalar` — absent/erroring/zero-credential CLI warns once, caller receives legacy `go|zen|both` behavior (spec Requirement: Non-Fatal Failure Posture).
+- [x] 4.7 [GREEN] `internal/api/inventory.go`: implement `SubscriptionInventory` interface, `execInventoryReader` (TTL/single-flight mirroring `execDiscoverer`, `discover.go:209-283`), `noopInventoryReader{}` under `testing.Testing()`, `Client.inventoryReader()` resolver.
+- [x] 4.8 `go test ./internal/api/... -run 'TestParseProvidersOutput|TestExecInventoryReader' -v` green.
+- [x] 4.9 [RED] `cmd/somm/setup_test.go`: `TestSetup_TierScreenReplacedByDiscovery` — with 4 discovered providers, `somm setup` skips the blocking go/zen prompt and persists all four identifiers (setup-wizard spec, MODIFIED Requirement: Tier Capture, Scenario "Discovery replaces the blocking question").
+- [x] 4.10 [RED] `TestSetup_DiscoveryRerunsWithoutForce` — a newly configured provider is added to `SOMM_OC_TIER` on a plain re-run, without `--force` (spec Scenario "Discovery re-runs on every setup call, without --force").
+- [x] 4.11 [RED] `TestSetup_DiscoveryUnavailableFallsBackToLegacyPrompt` — CLI absent/zero providers shows the legacy go/zen prompt, once-only, `--force`-gated (spec Scenario "Discovery unavailable falls back to the legacy prompt, once-only").
+- [x] 4.12 [GREEN] `cmd/somm/setup.go`: replace `existingTier`/`skipTierScreen` gating (`setup.go:104-108, 161-176`) with a subscription-inventory call; on success, skip `scrTier` and persist the discovered set every run; on failure, keep the existing once-only go/zen gate.
+- [x] 4.13 [GREEN] `cmd/somm/tui.go`: `scrTier`/`updateTier`/`viewTier` (`tui.go:38-39, 621-656, 812-816`) stay as the fallback screen only — no removal.
+- [x] 4.14 [RED] `TestSaveEnvFile_PersistsDiscoveredSetNotScalar` — `.env` gets `SOMM_OC_TIER=opencode-go,openai,kimi-for-coding,github-copilot` (setup-wizard spec, MODIFIED Requirement: Persistence, Scenario "Save writes the discovered subscription set, not a single scalar").
+- [x] 4.15 [GREEN] `cmd/somm/setup.go` `saveEnvFile` (`setup.go:202-204`): join the discovered identifier slice with commas for `SOMM_OC_TIER`.
+- [x] 4.16 `go test ./cmd/somm/... -run 'TestSetup|TestSaveEnvFile' -v` green.
+
+### Phase 4 — implementation notes
+
+- Provider identifiers are derived by lowercasing display names and replacing runs of non-alphanumeric characters with hyphens, producing `openai`, `kimi-for-coding`, `opencode-go`, and `github-copilot` for the fixture credentials.
+- `execInventoryReader` mirrors the existing discovery seam with a five-minute success cache, sixty-second failure cache, single-flight calls, bounded subprocess output, timeout, and `SOMM_INVENTORY=off`; setup receives an error/empty result and retains the legacy scalar prompt.
+- The setup state machine keeps `scrTier`, `updateTier`, and `viewTier` intact as the unavailable-inventory fallback. Successful discovery bypasses that screen on every setup flow and joins identifiers before the existing `saveEnvFile` path.
+- The persistence assertion was already supported by the existing string-based `.env` writer; a new `joinSubscriptionIDs` RED/GREEN cycle proves the newly introduced slice-to-comma transformation used by discovery.
 
 ## Phase 5: Contract Opening (PR 5)
 
-- [ ] 5.1 [RED] `internal/profile/resolve_test.go`: `TestTierCurrency_MultiValueNoFatalError` — `SOMM_OC_TIER=opencode-go,openai` resolves without "unrecognized SOMM_OC_TIER value" (setup-wizard spec, Persistence Scenario "Multi-value tier resolves without a fatal error"; design D-G row 4).
-- [ ] 5.2 [RED] `TestTierCurrency_UnavailableInventoryFallsBackToScalarGate` — when inventory is unavailable, exactly `""`/`"go"`/`"zen"` are accepted and others rejected, preserving `cmd/somm/main_test.go:95-131`'s fail-loud assertion (design D-G row 3).
-- [ ] 5.3 [GREEN] `internal/profile/resolve.go` `TierCurrency` (`resolve.go:38-47`): accept a comma-separated list; validate each token against the discovered inventory when available, else fall back to the `""/go/zen` gate.
-- [ ] 5.4 [RED] `TestListModelsSchema_AcceptsDiscoveredIdentifier` — `subscription: "openai"` succeeds, not rejected as an invalid enum (subscription-inventory spec, MODIFIED Requirement: Open Subscription Domain, Scenario "A discovered identifier outside go/zen/both is accepted").
-- [ ] 5.5 [GREEN] `cmd/somm/main.go:327`: remove the `enum` constraint from `listModelsSchema`, keep `type: string` + `default: "both"`, document accepted values in `description`.
-- [ ] 5.6 [RED] `TestBuildModelSummary_BySubscriptionSupersetKeys` — `bySubscription` always has `go`/`zen`/`both` present plus one key per discovered provider (spec Scenario "bySubscription reports counts for discovered identifiers").
-- [ ] 5.7 [GREEN] `cmd/somm/main.go` `buildModelSummary` (`main.go:400-406`): extend the `bySubscription` map with one entry per discovered provider identifier, keeping `go`/`zen`/`both` always present.
-- [ ] 5.8 `go build ./... && go test ./... -v` full regression across all 7 slices; confirm every item in proposal.md's Success Criteria.
+- [x] 5.1 [RED] `internal/profile/resolve_test.go`: `TestTierCurrency_MultiValueNoFatalError` — `SOMM_OC_TIER=opencode-go,openai` resolves without "unrecognized SOMM_OC_TIER value" (setup-wizard spec, Persistence Scenario "Multi-value tier resolves without a fatal error"; design D-G row 4).
+- [x] 5.2 [RED] `TestTierCurrency_UnavailableInventoryFallsBackToScalarGate` — when inventory is unavailable, exactly `""`/`"go"`/`"zen"` are accepted and others rejected, preserving `cmd/somm/main_test.go:95-131`'s fail-loud assertion (design D-G row 3).
+- [x] 5.3 [GREEN] `internal/profile/resolve.go` `TierCurrency` (`resolve.go:38-47`): accept a comma-separated list; validate each token against the discovered inventory when available, else fall back to the `""/go/zen` gate.
+- [x] 5.4 [RED] `TestListModelsSchema_AcceptsDiscoveredIdentifier` — `subscription: "openai"` succeeds, not rejected as an invalid enum (subscription-inventory spec, MODIFIED Requirement: Open Subscription Domain, Scenario "A discovered identifier outside go/zen/both is accepted").
+- [x] 5.5 [GREEN] `cmd/somm/main.go:327`: remove the `enum` constraint from `listModelsSchema`, keep `type: string` + `default: "both"`, document accepted values in `description`.
+- [x] 5.6 [RED] `TestBuildModelSummary_BySubscriptionSupersetKeys` — `bySubscription` always has `go`/`zen`/`both` present plus one key per discovered provider (spec Scenario "bySubscription reports counts for discovered identifiers").
+- [x] 5.7 [GREEN] `cmd/somm/main.go` `buildModelSummary` (`main.go:400-406`): extend the `bySubscription` map with one entry per discovered provider identifier, keeping `go`/`zen`/`both` always present.
+- [x] 5.8 `go build ./... && go test ./... -v` full regression across all 7 slices; confirm every item in proposal.md's Success Criteria.
+
+### Phase 5 — implementation notes
+
+- `TierCurrency` accepts optional discovered provider identifiers from the caller; without a non-empty inventory it preserves the legacy `""`/`go`/`zen` gate. Comma-separated values are trimmed and compared case-insensitively, while unknown identifiers remain fatal.
+- `run` obtains the cached subscription inventory before resolving `SOMM_OC_TIER` and passes its provider IDs through both tier validation and profile resolution. Inventory errors remain non-fatal and therefore retain the legacy gate.
+- `listModelsSchema` is an open string contract with `both` as the default, and `bySubscription` keeps the legacy keys while adding discovered provider IDs from either `ProviderID` or widened `Subscription` values.
+- Focused PR5 tests, `go build ./...`, and `go vet ./...` pass. `go test ./... -short` passes; the normal non-short full suite still has the pre-existing `internal/api.TestExecDiscoverer_RealCLI` failure because the installed `opencode` exits with status 1, unrelated to Phase 5.

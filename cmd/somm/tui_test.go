@@ -295,6 +295,71 @@ func TestKeyInputEntersTierScreenAfterLastField(t *testing.T) {
 	}
 }
 
+func TestSetup_TierScreenReplacedByDiscovery(t *testing.T) {
+	m := testModel(t)
+	m.discoverSubscriptionsFn = func() ([]string, error) {
+		return []string{"openai", "kimi-for-coding", "opencode-go", "github-copilot"}, nil
+	}
+	m = m.enterProviders()
+	m = sendKey(m, "enter")
+	m = submitAllKeyFields(m)
+
+	if m.screen != scrConfigProgress {
+		t.Fatalf("screen = %v, want scrConfigProgress without a tier prompt", m.screen)
+	}
+	if got := m.keys["SOMM_OC_TIER"]; got != "openai,kimi-for-coding,opencode-go,github-copilot" {
+		t.Fatalf("SOMM_OC_TIER = %q, want discovered provider identifiers", got)
+	}
+}
+
+func TestSetup_DiscoveryRerunsWithoutForce(t *testing.T) {
+	m := testModel(t)
+	m.presetTier = "opencode-go,opencode-zen"
+	m.skipTierScreen = true
+	m.discoverSubscriptionsFn = func() ([]string, error) {
+		return []string{"opencode-go", "opencode-zen", "openai"}, nil
+	}
+	m = m.enterProviders()
+	m = sendKey(m, "enter")
+	m = submitAllKeyFields(m)
+
+	if m.screen != scrConfigProgress {
+		t.Fatalf("screen = %v, want scrConfigProgress on a plain rerun", m.screen)
+	}
+	if got := m.keys["SOMM_OC_TIER"]; got != "opencode-go,opencode-zen,openai" {
+		t.Fatalf("SOMM_OC_TIER = %q, want the refreshed discovered set", got)
+	}
+}
+
+func TestSetup_DiscoveryUnavailableFallsBackToLegacyPrompt(t *testing.T) {
+	m := testModel(t)
+	m.discoverSubscriptionsFn = func() ([]string, error) {
+		return nil, errors.New("opencode providers list unavailable")
+	}
+	m = m.enterProviders()
+	m = sendKey(m, "enter")
+	m = submitAllKeyFields(m)
+	if m.screen != scrTier {
+		t.Fatalf("screen = %v, want scrTier when discovery is unavailable", m.screen)
+	}
+
+	m = testModel(t)
+	m.presetTier = "zen"
+	m.skipTierScreen = true
+	m.discoverSubscriptionsFn = func() ([]string, error) {
+		return nil, errors.New("zero credentials")
+	}
+	m = m.enterProviders()
+	m = sendKey(m, "enter")
+	m = submitAllKeyFields(m)
+	if m.screen != scrConfigProgress {
+		t.Fatalf("screen = %v, want scrConfigProgress on legacy once-only rerun", m.screen)
+	}
+	if got := m.keys["SOMM_OC_TIER"]; got != "zen" {
+		t.Fatalf("SOMM_OC_TIER = %q, want preserved legacy tier", got)
+	}
+}
+
 func TestTierCursorMovesAndWraps(t *testing.T) {
 	m := testModel(t)
 	m = m.enterProviders()

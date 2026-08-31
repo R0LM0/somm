@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 const (
@@ -30,20 +31,36 @@ func Resolve(flagPath string) (*Profile, error) {
 }
 
 // TierCurrency maps a persisted SOMM_OC_TIER value to its effective default
-// currency: an unset tier ("") defaults to usd (today's behavior), "go" and
-// "zen" both resolve to quota (the tier is stored as-is, not collapsed to a
-// boolean, so a future per-tier table split needs no re-prompt), and any
-// other value is a fatal error — never a silent fallback (role-profiles
-// spec, design Decision 5).
-func TierCurrency(tier string) (string, error) {
-	switch tier {
-	case "":
+// currency: an unset tier ("") defaults to usd (today's behavior), while a
+// legacy or discovered subscription list resolves to quota. When discovered
+// subscriptions are unavailable, only the legacy go/zen scalar values are
+// accepted; any other value is a fatal error, never a silent fallback
+// (role-profiles spec, design Decision 5).
+func TierCurrency(tier string, knownSubscriptions ...[]string) (string, error) {
+	if tier == "" {
 		return CurrencyUSD, nil
-	case "go", "zen":
-		return CurrencyQuota, nil
-	default:
-		return "", fmt.Errorf("unrecognized SOMM_OC_TIER value %q (valid: go, zen)", tier)
 	}
+
+	valid := map[string]struct{}{
+		"go":  {},
+		"zen": {},
+	}
+	if len(knownSubscriptions) > 0 && len(knownSubscriptions[0]) > 0 {
+		for _, subscription := range knownSubscriptions[0] {
+			subscription = strings.TrimSpace(strings.ToLower(subscription))
+			if subscription != "" {
+				valid[subscription] = struct{}{}
+			}
+		}
+	}
+
+	for _, subscription := range strings.Split(tier, ",") {
+		subscription = strings.TrimSpace(strings.ToLower(subscription))
+		if _, ok := valid[subscription]; !ok {
+			return "", fmt.Errorf("unrecognized SOMM_OC_TIER value %q (valid: go, zen, or discovered subscription identifiers)", tier)
+		}
+	}
+	return CurrencyQuota, nil
 }
 
 // ApplyTierCurrency overwrites the effective currency of every role whose
@@ -65,15 +82,16 @@ func ApplyTierCurrency(p *Profile, currency string) {
 // does, then refines it with the OpenCode tier captured by the setup
 // wizard: TierCurrency derives the tier's effective currency (fatal on an
 // unrecognized tier), and ApplyTierCurrency overwrites only the roles whose
-// currency was not set explicitly. Load always yields a complete profile
-// first, so the tier only ever refines an already-usable state — it never
-// leaves a half-resolved profile (design Decision 5).
-func ResolveWithTier(flagPath, tier string) (*Profile, error) {
+// currency was not set explicitly. knownSubscriptions is optional so callers
+// without live inventory retain the legacy scalar gate. Load always yields a
+// complete profile first, so the tier only ever refines an already-usable
+// state — it never leaves a half-resolved profile (design Decision 5).
+func ResolveWithTier(flagPath, tier string, knownSubscriptions ...[]string) (*Profile, error) {
 	p, err := resolveSource(flagPath)
 	if err != nil {
 		return nil, err
 	}
-	currency, err := TierCurrency(tier)
+	currency, err := TierCurrency(tier, knownSubscriptions...)
 	if err != nil {
 		return nil, err
 	}

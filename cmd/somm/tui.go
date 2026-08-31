@@ -134,10 +134,11 @@ type Model struct {
 	latestVersion     string
 	currentVersion    string
 
-	updateBinaryFn func(string) error
-	saveEnvFileFn  func(string, map[string]string) error
-	writeConfigFn  func(string, *openCodeConfig) error
-	createAliasFn  func() error
+	updateBinaryFn          func(string) error
+	saveEnvFileFn           func(string, map[string]string) error
+	writeConfigFn           func(string, *openCodeConfig) error
+	createAliasFn           func() error
+	discoverSubscriptionsFn func() ([]string, error)
 
 	screen     screen
 	menu       []menuEntry
@@ -157,12 +158,10 @@ type Model struct {
 	keys      map[string]string
 	keyErr    string
 
-	// tiers/tierCursor drive scrTier, the OpenCode tier (go|zen) capture
-	// screen inserted between "Key Prompts" and "Persistence". presetTier
+	// tiers/tierCursor drive the legacy scrTier fallback. presetTier
 	// preselects the cursor with any tier already in .env; skipTierScreen
-	// skips the screen entirely when a tier is already persisted and
-	// --force was not passed (setup-wizard spec, Requirement: Tier
-	// Capture).
+	// preserves the once-only behavior when inventory is unavailable and a
+	// tier is already persisted without --force.
 	tiers          []string
 	tierCursor     int
 	presetTier     string
@@ -178,16 +177,17 @@ type Model struct {
 }
 
 type modelInit struct {
-	configPath        string
-	config            *openCodeConfig
-	binaryPath        string
-	envPath           string
-	alreadyConfigured bool
-	updateAvailable   bool
-	latestVersion     string
-	currentVersion    string
-	presetTier        string
-	skipTierScreen    bool
+	configPath              string
+	config                  *openCodeConfig
+	binaryPath              string
+	envPath                 string
+	alreadyConfigured       bool
+	updateAvailable         bool
+	latestVersion           string
+	currentVersion          string
+	presetTier              string
+	skipTierScreen          bool
+	discoverSubscriptionsFn func() ([]string, error)
 }
 
 func newModel(init modelInit) Model {
@@ -196,21 +196,22 @@ func newModel(init modelInit) Model {
 	sp.Style = titleStyle
 
 	m := Model{
-		configPath:        init.configPath,
-		config:            init.config,
-		binaryPath:        init.binaryPath,
-		envPath:           init.envPath,
-		alreadyConfigured: init.alreadyConfigured,
-		updateAvailable:   init.updateAvailable,
-		latestVersion:     init.latestVersion,
-		currentVersion:    init.currentVersion,
-		presetTier:        init.presetTier,
-		skipTierScreen:    init.skipTierScreen,
-		spinner:           sp,
-		updateBinaryFn:    updateBinary,
-		saveEnvFileFn:     saveEnvFile,
-		writeConfigFn:     writeConfig,
-		createAliasFn:     createPowerShellAlias,
+		configPath:              init.configPath,
+		config:                  init.config,
+		binaryPath:              init.binaryPath,
+		envPath:                 init.envPath,
+		alreadyConfigured:       init.alreadyConfigured,
+		updateAvailable:         init.updateAvailable,
+		latestVersion:           init.latestVersion,
+		currentVersion:          init.currentVersion,
+		presetTier:              init.presetTier,
+		skipTierScreen:          init.skipTierScreen,
+		discoverSubscriptionsFn: init.discoverSubscriptionsFn,
+		spinner:                 sp,
+		updateBinaryFn:          updateBinary,
+		saveEnvFileFn:           saveEnvFile,
+		writeConfigFn:           writeConfig,
+		createAliasFn:           createPowerShellAlias,
 	}
 	m.menu = buildMenu(m)
 	return m
@@ -609,15 +610,23 @@ func (m Model) updateProviderKeyInput(msg tea.KeyMsg) (Model, tea.Cmd) {
 	return m, cmd
 }
 
-// afterKeyCollection routes from provider-key collection to whatever comes
-// next, once there are no more keys left to collect — reached either after
-// the last key field is submitted, or when there were no key fields to
-// collect at all (every provider deselected on the providers screen). When a
-// tier is already persisted and --force was not passed, the tier screen is
-// skipped and the persisted value is re-seeded so saveEnvFile's whole-file
-// rewrite doesn't drop it (setup-wizard spec, Requirement: Tier Capture "not
-// re-asked"). Otherwise, it moves on to the tier capture screen.
+// afterKeyCollection discovers the current subscription set before falling
+// back to the legacy tier screen. A successful discovery always wins, even
+// when a prior SOMM_OC_TIER exists, so plain setup reruns refresh the set.
 func (m Model) afterKeyCollection() (Model, tea.Cmd) {
+	if m.discoverSubscriptionsFn != nil {
+		if subscriptions, err := m.discoverSubscriptionsFn(); err == nil && len(subscriptions) > 0 {
+			m.keys["SOMM_OC_TIER"] = joinSubscriptionIDs(subscriptions)
+			m.screen = scrConfigProgress
+			return m, tea.Batch(m.spinner.Tick, doSaveConfigCmd(m))
+		}
+	}
+	return m.afterLegacyTierCollection()
+}
+
+// afterLegacyTierCollection preserves the original once-only go/zen flow
+// for installations where local provider inventory is unavailable.
+func (m Model) afterLegacyTierCollection() (Model, tea.Cmd) {
 	if m.skipTierScreen {
 		m.keys["SOMM_OC_TIER"] = m.presetTier
 		m.screen = scrConfigProgress
@@ -641,11 +650,7 @@ func tierCursorFor(preset string, tiers []string) int {
 	return 0
 }
 
-// updateTier handles the OpenCode tier (go|zen) capture screen: up/down
-// move the cursor, enter persists the selection into m.keys and advances
-// to scrConfigProgress, esc returns to the last key field without skipping
-// the tier — D1 fixes the answer domain to go|zen, there is no "none"
-// choice (setup-wizard spec, Requirement: Tier Capture).
+// updateTier handles the legacy OpenCode tier (go|zen) fallback screen.
 func (m Model) updateTier(msg tea.KeyMsg) (Model, tea.Cmd) {
 	switch msg.String() {
 	case "j", "down":
